@@ -21,12 +21,13 @@
 
 An installation synced by Argo CD, or applied from `helm template` output, must manage all three Secrets itself before it moves to this chart. Follow the steps in this order. Do not change the values first.
 
-Before you start, open the Backend Status page and note the installation ID and status in the **Installation Identity** section. Set the variables the commands use:
+Set the variables the commands use. Do not note or copy anything from the running installation yet; step 1 comes first:
 
 ```bash
 export KUBE_CONTEXT=
 export NAMESPACE=
 export FULLNAME=noves-canton-data-app   # the release name, or fullnameOverride when set
+export ARGOCD_APP=                      # the Argo CD Application that syncs this release
 export SOURCE_ACCOUNTING_SECRET="$FULLNAME-accounting-token-encryption"
 export SOURCE_KEK_SECRET="$FULLNAME-installation-kek"
 export SOURCE_CANARY_SECRET="$FULLNAME-installation-canary"
@@ -34,7 +35,25 @@ export SOURCE_CANARY_SECRET="$FULLNAME-installation-canary"
 
 The three `SOURCE_` variables name the Secrets the installation uses now. The chart shortens generated names when the full name is long, so compare them with the output of `kubectl get secret -l app.kubernetes.io/instance=<release>` and set the exact names it lists.
 
-1. **Copy the live values into new Secrets** whose names differ from the generated ones. The copies go through private files that are removed afterwards, and the command confirms each copy without printing a value:
+1. **Pause automatic sync before you note or copy anything.** While the earlier chart is still the sync target, an automatic sync or self-heal can write a new accounting key and a new canary into the generated Secrets and restart the backend. If that happens after you copy the values in step 3 and before the sync in step 6, the copies no longer match what the backend used in between, and accounting provider credentials stored in that time cannot be decrypted with the copied key. First look at the current policy, because step 9 restores exactly that:
+
+   ```bash
+   argocd app get "${ARGOCD_APP:?set the Argo CD Application name}" -o yaml
+   ```
+
+   Note whether `spec.syncPolicy.automated` is present, and the `prune`, `selfHeal`, `allowEmpty` and `enabled` values it sets. If it is absent, or has `enabled: false`, sync is already manual and there is nothing to pause. Otherwise pause it:
+
+   ```bash
+   argocd app set "${ARGOCD_APP:?set the Argo CD Application name}" --sync-policy none
+   ```
+
+   If the Application is defined declaratively (in Git, by a parent app-of-apps Application, by an ApplicationSet template or by another tool), pause it there instead, by removing `spec.syncPolicy.automated` from that definition, and wait until the change has reached the Application. A change made only with the CLI is reverted by whatever owns the definition, which turns automatic sync back on in the middle of the migration. Run the `argocd app get` command again and continue only when `spec.syncPolicy` shows no `automated` block, or one with `enabled: false`.
+
+   An automatic sync that was already running when you paused is not stopped by the pause, and a sync that failed (with an earlier chart, often on the immutable-field error listed below) may still be retrying. Before you note the installation identity or copy any live value, let that operation finish or terminate it, and confirm in Argo CD that the Application has no operation still running or retrying. The earlier chart's sync does not have to succeed; it only has to be over.
+
+   Leave automatic sync paused through step 8, and do not start a sync of the earlier chart by hand. If you apply `helm template` output yourself instead, do not apply output of the earlier chart during these steps.
+2. **Only now note the installation identity.** Open the Backend Status page and note the installation ID and status in the **Installation Identity** section.
+3. **Copy the live values into new Secrets** whose names differ from the generated ones. The copies go through private files that are removed afterwards, and the command confirms each copy without printing a value:
 
    ```bash
    (
@@ -68,7 +87,7 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
    ```
 
    The block stops at the first failure and prints `Copied all three values.` only when every copy matches its source.
-2. **Keep Argo CD from pruning the old Secrets** during the next sync, so that they stay until you have verified the result. Helm's `helm.sh/resource-policy: keep` annotation does not stop Argo CD from pruning:
+4. **Keep Argo CD from pruning the old Secrets** during the next sync, so that they stay until you have verified the result. Helm's `helm.sh/resource-policy: keep` annotation does not stop Argo CD from pruning:
 
    ```bash
    kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
@@ -81,7 +100,7 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
    ```
 
    Argo CD reports the Application as out of sync while Secrets it would prune remain.
-3. **Set all three `existingSecret` values**, together with the new chart version:
+5. **Set all three `existingSecret` values**, together with the new chart version:
 
    ```yaml
    accounting:
@@ -99,8 +118,8 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
    ```
 
    `installation.kek.existingSecret` and `installation.canary.existingSecret` must not name `<fullname>-installation-kek` or `<fullname>-installation-canary`: the chart reserves the names it generates. Use distinct names for all three.
-4. **Sync the Application.** The backend and frontend restart once to mount the new Secrets. With these values the render contains no random data, so later syncs show no difference and restart nothing.
-5. **Verify before removing anything.** The backend becomes ready, and the **Installation Identity** section of the Backend Status page shows the same installation ID and status you noted before the change:
+6. **Sync the Application by hand**, for example with `argocd app sync "$ARGOCD_APP"`. Automatic sync stays paused. The backend and frontend restart once to mount the new Secrets. With these values the render contains no random data, so later syncs show no difference and restart nothing.
+7. **Verify before removing anything.** The backend becomes ready, and the **Installation Identity** section of the Backend Status page shows the same installation ID and status you noted in step 2:
 
    ```bash
    kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
@@ -109,7 +128,7 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
    ```
 
    Then check each accounting provider integration, as described below.
-6. **Only then remove the old generated Secrets.** Make sure the accounting key and the KEK are in your backup first:
+8. **Only then remove the old generated Secrets.** Make sure the accounting key and the KEK are in your backup first:
 
    ```bash
    kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
@@ -120,7 +139,15 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
      "${SOURCE_CANARY_SECRET:?set the current canary Secret name}"
    ```
 
-**The accounting key may already have been replaced.** With earlier chart versions the generated accounting Secret was not immutable, so every Argo CD sync could write a new random key into it while Kubernetes rejected the new KEK in the same sync. The value you copy in step 1 is then the latest key, not the one your stored provider credentials were encrypted with, and the earlier key cannot be read back from the live Secret. If you have a backup of the earlier key, use it as the value of the new accounting Secret; see [Restore or rotate the accounting key](helm.md#restore-or-rotate-the-accounting-key). After the migration, open each accounting provider integration (QuickBooks, Xero) and confirm that it still refreshes and exports. If one fails and no backup of its key exists, contact Noves support to reset that integration so that it can be connected again; **Disconnect** may fail as well, because it reads the stored credentials first.
+9. **Restore the sync policy you noted in step 1**, and only now that step 7 has passed and step 8 is done. If sync was manual before, leave it manual. Otherwise:
+
+   ```bash
+   argocd app set "${ARGOCD_APP:?set the Argo CD Application name}" --sync-policy automated
+   ```
+
+   Add `--auto-prune`, `--self-heal` and `--allow-empty` to that command only for the options that were on in step 1. Do not enable an option that was off before. For a declaratively defined Application, put the `spec.syncPolicy.automated` block back into its definition exactly as it was.
+
+**The accounting key may already have been replaced.** With earlier chart versions the generated accounting Secret was not immutable, so every Argo CD sync could write a new random key into it while Kubernetes rejected the new KEK in the same sync. The value you copy in step 3 is then the latest key, not the one your stored provider credentials were encrypted with, and the earlier key cannot be read back from the live Secret. If you have a backup of the earlier key, use it as the value of the new accounting Secret; see [Restore or rotate the accounting key](helm.md#restore-or-rotate-the-accounting-key). After the migration, open each accounting provider integration (QuickBooks, Xero) and confirm that it still refreshes and exports. If one fails and no backup of its key exists, contact Noves support to reset that integration so that it can be connected again; **Disconnect** may fail as well, because it reads the stored credentials first.
 
 **A new Argo CD installation** creates the namespace and the three Secrets before the first sync, each from `openssl rand -base64 32 | tr -d '\n'` written to a private file. See [New installation](helm.md#new-installation).
 
