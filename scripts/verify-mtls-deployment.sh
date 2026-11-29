@@ -34,6 +34,10 @@ common=(
   --set-string oidc.auth0.domain=auth.example.com
   --set-string oidc.auth0.clientId=test-client
   --set-string oidc.auth0.audience=test-audience
+  # helm template renders without a cluster, where the chart refuses to generate keys.
+  --set-string accounting.tokenEncryption.existingSecret=operator-accounting-key
+  --set-string installation.kek.existingSecret=operator-kek
+  --set-string installation.canary.existingSecret=operator-canary
 )
 
 run_helm lint "$chart" "${common[@]}"

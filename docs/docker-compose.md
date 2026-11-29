@@ -308,7 +308,7 @@ On upgrade, rerun the installer from the chosen release. It updates the three of
 
 ## 5. Create local secrets
 
-`install-compose.sh` generates the database password when `.env` still contains the example placeholder. It also creates `.state/accounting.env` with a random 32-byte `ACCOUNTING_TOKEN_ENCRYPTION_KEY`. The file is reused on every installer run. Back it up with the database: replacing it makes stored accounting-provider credentials unreadable.
+`install-compose.sh` generates the database password when `.env` still contains the example placeholder. It also creates `.state/accounting.env` with a random 32-byte `ACCOUNTING_TOKEN_ENCRYPTION_KEY`. The file is reused on every installer run. Back it up with the database: replacing it makes stored accounting-provider credentials unreadable. Restore the original file from a backup; if none exists, contact Noves support to reset the affected integrations so that they can be connected again.
 
 For a manual installation that does not use the installer, generate it once:
 
@@ -331,7 +331,7 @@ The installer also creates the two files behind the installation credential (see
 
 If an interrupted installer leaves `.state/.install.lock`, remove that directory only after confirming no installer is running. After a failure, fix the reported error and rerun the same installer command; the backend and frontend may be stopped or partly recreated, so do not restart either separately while their canary files may differ.
 
-Keep `.state/installation-kek` with your database backup; see the [KEK backup and restore rule](security.md#installation-credential-secrets). If the installer reports a missing KEK, restore that file before rerunning. Delete `.state/installation-kek.created` only when you have discarded the database and are starting a new installation. If the whole `.state` directory was lost but the database remains, restore the original KEK before running the installer.
+Keep `.state/installation-kek` with your database backup; see the [KEK backup and restore rule](security.md#installation-credential-secrets). If the installer reports a missing KEK, restore that file before rerunning. Delete `.state/installation-kek.created` only when you have discarded the database and are starting a new installation. If the whole `.state` directory was lost but the database remains, restore the original KEK before running the installer. Only when no copy of the original KEK exists, follow [Recover when the original KEK is lost](#recover-when-the-original-kek-is-lost).
 
 For a manual installation that does not use the installer, create the files as root before starting the app. Create the KEK only if it does not exist yet:
 
@@ -378,6 +378,86 @@ chmod 644 "$APP_INSTALL_DIR/docker-compose/.state/nodes-config.json"
 ```
 
 The installer applies mode `0600` to the generated accounting file. The node configuration contains certificate paths but no credential contents; mode `0644` lets the non-root backend read its bind mount. Keep the private key in `.state/certificates` group-readable only as needed by the container user.
+
+#### Recover when the original KEK is lost
+
+Use this only when the original `.state/installation-kek` cannot be recovered at all: no backup and no other copy. If any copy exists, restore that file instead. This procedure gives up the installation's current identity.
+
+The symptom is a backend that exits at startup after logging:
+
+```text
+Installation key store failed closed: the configured key-encryption key does not decrypt the installation key stored for node <node id>.
+```
+
+The database keeps one installation credential per node in the `installation_credentials` table. Removing a node's row makes the backend treat that node as never enrolled: at the next start it creates a new signing key, encrypts it with the KEK file it is given, and enrolls again without further action. Nothing else in the database changes. Ledger history, indexes, reports, exports and settings stay as they are. The node receives a new installation identity, and its account features stay unavailable until the new enrollment is active.
+
+Do not remove the database volume or run `down --volumes` to recover from a lost KEK.
+
+1. Stop the backend:
+
+   ```bash
+   cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
+   docker compose --env-file .env -f compose.yaml stop backend
+   ```
+
+2. List the stored credentials. The output holds node ids, statuses and installation ids, and no key material:
+
+   ```bash
+   cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
+   docker compose --env-file .env -f compose.yaml exec -T database \
+     sh -ec 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT validator_node_id, status, installation_id FROM installation_credentials ORDER BY validator_node_id"'
+   ```
+
+   One KEK protects the credential of every node, and the log names only the first node it could not decrypt. The affected nodes are the ids from `.state/nodes-config.json` whose status is not `none`. A single-node installation has one, `main-node` unless you changed it.
+3. Remove the row of one affected node. Set `NODE_ID` to its exact id; the value is passed to `psql` as a quoted literal and never becomes part of the SQL text:
+
+   ```bash
+   export NODE_ID=main-node
+
+   cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
+   docker compose --env-file .env -f compose.yaml exec -T database \
+     sh -ec 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -v ON_ERROR_STOP=1 -v node="$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+     sh "${NODE_ID:?set NODE_ID to the affected node id}" <<'SQL'
+   \set ON_ERROR_STOP on
+   BEGIN;
+   DELETE FROM installation_credentials WHERE validator_node_id = :'node';
+   SELECT :ROW_COUNT = 1 AS removed \gset
+   \if :removed
+   COMMIT;
+   \echo Removed the installation credential of node :node
+   \else
+   ROLLBACK;
+   DO $$ BEGIN RAISE EXCEPTION 'No installation credential is stored for that node id. Nothing was changed.'; END $$;
+   \endif
+   SQL
+   ```
+
+   The command prints `Removed the installation credential of node <node id>` when it removed exactly that row. For any other node id it changes nothing and fails. With several nodes, run it once for each affected node id from step 2.
+
+   The statement runs as the database role in `POSTGRES_USER` (`appuser`), which owns the application tables in a Compose installation. A restricted runtime login that you configured separately has no `DELETE` on this table and fails with `permission denied for table installation_credentials`.
+4. Start the backend with the KEK the installation uses from now on, then back that file up with the database:
+
+   - If `.state/installation-kek` exists, it becomes the installation's KEK. Start the backend:
+
+     ```bash
+     cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
+     docker compose --env-file .env -f compose.yaml up -d backend
+     ```
+
+   - If the file is gone, the installer refuses to create a key while `.state/installation-kek.created` exists. The credential rows are removed now, so delete that record and rerun the installer, which creates a new KEK and starts both containers. The command removes only that one file and succeeds if it is already missing, as it is when the whole `.state` directory was lost:
+
+     ```bash
+     rm -f "${APP_INSTALL_DIR:?set the installation directory}/docker-compose/.state/installation-kek.created"
+     ./scripts/install-compose.sh --directory "$APP_INSTALL_DIR"
+     ```
+
+5. Verify that the backend is ready and no longer logs `failed closed`:
+
+   ```bash
+   curl -fsS http://127.0.0.1:8090/ready
+   ```
+
+   Then open the Backend Status page: the **Installation Identity** section shows each recovered node enrolling and then active, with an installation ID different from the one listed in step 2. Account features return when the status is active.
 
 ### Optional S3 storage
 
