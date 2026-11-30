@@ -259,20 +259,23 @@ impersonate the cluster probe or the computed secret values below.
 {{- end -}}
 
 {{/*
-"true" when this render can read the release namespace, "false" otherwise.
+"true" when this render received cluster state for the release namespace, "false" otherwise.
 
-lookup answers "not found" both for an object that is absent and for a renderer that has no cluster
-access at all (helm template, Argo CD's repo server, helm lint, client-side dry runs). The two are told
-apart by reading an object Kubernetes itself publishes in every namespace, the kube-root-ca.crt
-ConfigMap. An absent ConfigMap is deliberately treated as "cannot read": that is also the answer when
-the namespace does not exist yet (helm install --create-namespace renders before creating it), and the
-fix there is to create the namespace first. A caller that is forbidden to read ConfigMaps gets Helm's
-own lookup error instead. The probe has no values override and is memoized once per render.
+A lookup by name answers with an empty map both for an object that is absent and for a renderer that
+has no cluster access at all (helm template, Argo CD's repo server, helm lint, client-side dry runs).
+The two are told apart by listing the Secrets of the release namespace. A renderer with cluster access
+always gets a SecretList object back (apiVersion, kind, metadata, items), also when the list holds no
+item; a renderer without cluster access gets an empty map. So the answer is the truthiness of the
+response object itself, never of its items: an empty namespace is readable. A namespace that does not
+exist yet is readable as well, because the API server answers a namespaced list there with an empty
+SecretList. That is what helm install --create-namespace renders against, and it generates the Secrets
+like any other new installation. A caller that is forbidden to list Secrets gets Helm's own lookup
+error instead. The probe has no values override and is memoized once per render.
 */}}
 {{- define "cda.clusterReadable" -}}
 {{- include "cda.renderState" . -}}
 {{- if not (hasKey .Release.cdaRenderState "clusterReadable") -}}
-{{- $_ := set .Release.cdaRenderState "clusterReadable" (not (empty (lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt"))) -}}
+{{- $_ := set .Release.cdaRenderState "clusterReadable" (not (empty (lookup "v1" "Secret" .Release.Namespace ""))) -}}
 {{- end -}}
 {{- .Release.cdaRenderState.clusterReadable | toString -}}
 {{- end -}}
@@ -307,7 +310,8 @@ lookups and the reserved-name rules) goes through this helper. Arguments: dict w
 {{/*
 The Secret data values (base64 of the 44-character text) of the three per-installation secrets, as
 YAML with keys "kek", "canary" and "accounting", plus "kekGenerated" when this render created a new
-KEK. An operator-managed Secret contributes its value whenever lookup can read it, so its KEK checksum
+KEK and "accountingImmutable", which says whether the generated accounting Secret is rendered with
+immutable: true. An operator-managed Secret contributes its value whenever lookup can read it, so its KEK checksum
 guards it the same way and its canary checksum rolls both Deployments when it changes; the key is
 absent otherwise. Every lookup of the chart lives in this file, so a test harness can substitute them
 in one place.
@@ -317,12 +321,13 @@ the pod checksum annotations all see the same random value; computing it per tem
 a different one. The pod templates carry a checksum of the KEK and the canary, so a regenerated canary
 or a restored KEK recreates the pods that copied the previous value.
 
-Generation rule, for all three. A value is generated only when the render can read the namespace
-(cda.clusterReadable) and found no Secret there. A renderer without cluster state would otherwise
-create new random keys on every render: Argo CD would replace the accounting key and the canary on
-each sync and present a new KEK each time. So when the namespace is not readable, every role that has
-neither a Secret found by lookup nor an existingSecret is collected, and the render fails once, naming
-all of the missing settings. A Secret that lookup did find is reused even when the probe is absent.
+Generation rule, for all three. A value is generated only when the render received cluster state
+(cda.clusterReadable) and found no Secret for that role. A renderer without cluster state would
+otherwise create new random keys on every render: Argo CD would replace the accounting key and the
+canary on each sync and present a new KEK each time. So when the render has no cluster state, every
+role that has neither a Secret found by lookup nor an existingSecret is collected, and the render fails
+once, naming all of the missing settings. A Secret that lookup did find is reused even when the probe
+answers "false".
 
 KEK rules. They apply to the chart-generated Secret and to an operator-managed one alike, so moving
 between them, or between operator Secrets or keys, is accepted only when the value stays the same. The
@@ -344,6 +349,13 @@ Secret found by lookup is reused byte for byte. A Secret that exists without its
 render failure, for the generated and the operator-managed Secret alike: generating a value there
 would replace the key those credentials were encrypted with. There is no lost-Secret detection and no
 rotation: a missing generated Secret on a readable namespace gets a new key.
+
+Accounting immutability. The generated Secret is rendered with immutable: true only when no live
+Secret was found, which is a new generation, or when the live Secret already is immutable. A live
+Secret that is mutable (the field absent or false, as every chart up to 4.2.7 created it) is rendered
+without the field, so an upgrade leaves the object as it is and a later rollback to such a chart does
+not have to unset a flag Kubernetes never lets go of. The field is never rendered as false, so an
+immutable Secret is never downgraded. The decision is memoized with the values, from the same lookup.
 */}}
 {{- define "cda.installationSecretValues" -}}
 {{- include "cda.installationDefaults" . -}}
@@ -382,6 +394,8 @@ existingSecret setting repairs. */ -}}
 {{- end -}}
 {{- $_ := set $values "accounting" $value -}}
 {{- end -}}
+{{- /* A new generation is immutable, an immutable live Secret stays immutable, a mutable one stays mutable. */ -}}
+{{- $_ := set $values "accountingImmutable" (or (not $accountingExisting) (eq (dig "immutable" false $accountingExisting | toString) "true")) -}}
 {{- /* Everything this render would have to generate. */ -}}
 {{- $generate := dict -}}
 {{- if and (not $existing) (not .Values.installation.kek.existingSecret) -}}
@@ -400,7 +414,7 @@ existingSecret setting repairs. */ -}}
 {{- $missing = append $missing . -}}
 {{- end -}}
 {{- end -}}
-{{- fail (printf "Refusing to generate secrets, because this render cannot read namespace %s (its kube-root-ca.crt ConfigMap was not found) and so cannot tell a new installation from an existing one. helm template, Argo CD and client-side dry runs render without cluster state and would generate new random keys on every render. Create the Secrets yourself and set each of these values to its Secret name: %s. If the database already contains data, reuse the existing key values; never generate new keys for it. If this is helm install or helm upgrade against a cluster, the namespace does not exist yet: create it first (kubectl create namespace %s) and run the command again. See the section \"Argo CD and helm template\" of docs/helm.md: https://github.com/Noves-Inc/canton-data-app/blob/master/docs/helm.md#argo-cd-and-helm-template" .Release.Namespace (join ", " $missing) .Release.Namespace) -}}
+{{- fail (printf "Refusing to generate secrets, because this render received no cluster state for namespace %s and so cannot tell a new installation from an existing one. helm template, Argo CD and client-side dry runs render without cluster state and would generate new random keys on every render. Create the Secrets yourself and set each of these values to its Secret name: %s. If the database already contains data, reuse the existing key values; never generate new keys for it. helm install and helm upgrade read the cluster and generate or reuse the Secrets themselves; preview them with --dry-run=server. See the section \"Argo CD and helm template\" of docs/helm.md: https://github.com/Noves-Inc/canton-data-app/blob/master/docs/helm.md#argo-cd-and-helm-template" .Release.Namespace (join ", " $missing)) -}}
 {{- end -}}
 {{- if hasKey $generate "kek" -}}
 {{- $_ := set $values "kek" (randBytes 32 | b64enc) -}}

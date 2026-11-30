@@ -227,16 +227,21 @@ The chart needs three more secrets that belong to this installation alone. When 
 
 | Secret | Used by | Lifecycle |
 |---|---|---|
-| `<fullname>-accounting-token-encryption` | backend, as `ACCOUNTING_TOKEN_ENCRYPTION_KEY`; encrypts the accounting provider credentials stored in the database | Immutable, retained during uninstall, reused on every upgrade and reinstall |
+| `<fullname>-accounting-token-encryption` | backend, as `ACCOUNTING_TOKEN_ENCRYPTION_KEY`; encrypts the accounting provider credentials stored in the database | Immutable when newly generated; an existing Secret is left as it is. Retained during uninstall, reused on every upgrade and reinstall |
 | `<fullname>-installation-kek` | backend only; encrypts the installation credential stored in the database | Immutable, retained during uninstall, reused on every upgrade and reinstall, never regenerated |
 | `<fullname>-installation-canary` | backend and frontend | Reused on upgrade, deleted on uninstall, new on every reinstall |
 
 `<fullname>` is the release name, or `fullnameOverride` when you set it. The last two are the secrets behind the installation credential (see [Security model](security.md#installation-credential-secrets)). Back up the accounting key and the KEK with the database: each one decrypts data stored there, and a new key cannot replace a lost one.
 
-The chart generates a value only when Helm can read the release namespace and finds no Secret there. `helm install` and `helm upgrade` read the cluster, so they generate the three Secrets on a new installation and reuse them afterwards. Two cases cannot generate and stop with `Refusing to generate secrets`:
+The chart generates a value only when Helm reads the cluster and finds no Secret for it. `helm install` and `helm upgrade` read the cluster, so they generate the three Secrets on a new installation and reuse them afterwards. This includes `helm install --create-namespace` into a namespace that does not exist yet. Helm needs permission to list and read Secrets in the release namespace; without it the command stops with Helm's own lookup error.
 
-- **The namespace does not exist yet.** Helm renders the chart before `--create-namespace` creates the namespace. Create the namespace first; the Secrets in this section need it anyway. Kubernetes publishes the `kube-root-ca.crt` ConfigMap the chart looks for a moment after it creates a namespace, so rerun the command if you created the namespace seconds ago.
-- **The renderer has no cluster access.** `helm template`, `--dry-run=client` and Argo CD render offline. Follow [Argo CD and helm template](#argo-cd-and-helm-template).
+A renderer without cluster access cannot generate and stops with `Refusing to generate secrets`: `helm template`, `--dry-run=client` and Argo CD render offline. Follow [Argo CD and helm template](#argo-cd-and-helm-template).
+
+An accounting Secret that already exists keeps the mutability it has. An upgrade from a chart that generated it without the immutable flag reuses the key byte for byte and does not add the flag; only a newly generated accounting Secret is immutable. Because the Secret stays mutable, a `helm rollback` to the revision before that upgrade does not fail on the immutable-field error. That holds only while the accounting key is the same in both revisions.
+
+**Rollback across an accounting key change is not safe.** Every Helm revision that rendered the generated Secret stores the key bytes of that time, and a rollback applies them again. Against a mutable Secret the rollback can succeed and still overwrite a key you restored or replaced by hand with the earlier one; against an immutable Secret it fails. After restoring or replacing the key, run the installation's normal `helm upgrade` so that the newest revision records the current key. Revisions older than that still hold another key: do not roll back to them. See [Restore or rotate the accounting key](#restore-or-rotate-the-accounting-key).
+
+Any newly generated accounting Secret is immutable: the one a new installation creates, and one the chart generates during an upgrade because the earlier Secret was lost. A rollback or deliberate downgrade to a chart version whose manifest for this Secret omits the immutable flag can then fail, because Kubernetes rejects an update that removes the flag from an immutable Secret. A new installation has no earlier revision, so there the caveat concerns only a deliberate downgrade. An upgrade that regenerates the Secret does have earlier revisions, and regenerating a Secret also changes the key: those revisions can contain a different key, and removing the immutable flag does not make a rollback to them safe. This compatibility note concerns only a chart downgrade that keeps the current key. That downgrade can proceed only after you explicitly recreate the Secret without the flag and with the same key. Changing the key does not help: the rejected change is the flag, not the value, and a different key cannot decrypt the stored accounting provider credentials.
 
 Upgrade from 4.1.3 using the new chart defaults plus a values file containing only your deployment overrides:
 
@@ -561,7 +566,7 @@ The three `SOURCE_` variables name the Secrets the installation uses now. The ch
 
    Add `--auto-prune`, `--self-heal` and `--allow-empty` to that command only for the options that were on in step 1. Do not enable an option that was off before. For a declaratively defined Application, put the `spec.syncPolicy.automated` block back into its definition exactly as it was.
 
-**The accounting key may already have been replaced.** With earlier chart versions the generated accounting Secret was not immutable, so every Argo CD sync could write a new random key into it while Kubernetes rejected the new KEK in the same sync. The value you copy in step 3 is then the latest key, not the one your stored provider credentials were encrypted with, and the earlier key cannot be read back from the live Secret. If you have a backup of the earlier key, use it as the value of the new accounting Secret; see [Restore or rotate the accounting key](#restore-or-rotate-the-accounting-key). After the migration, open each accounting provider integration (QuickBooks, Xero) and confirm that it still refreshes and exports. If one fails and no backup of its key exists, contact Noves support to reset that integration so that it can be connected again; **Disconnect** may fail as well, because it reads the stored credentials first. From this release on the generated accounting Secret is immutable and the key no longer changes.
+**The accounting key may already have been replaced.** With earlier chart versions the generated accounting Secret was not immutable, so every Argo CD sync could write a new random key into it while Kubernetes rejected the new KEK in the same sync. The value you copy in step 3 is then the latest key, not the one your stored provider credentials were encrypted with, and the earlier key cannot be read back from the live Secret. If you have a backup of the earlier key, use it as the value of the new accounting Secret; see [Restore or rotate the accounting key](#restore-or-rotate-the-accounting-key). After the migration, open each accounting provider integration (QuickBooks, Xero) and confirm that it still refreshes and exports. If one fails and no backup of its key exists, contact Noves support to reset that integration so that it can be connected again; **Disconnect** may fail as well, because it reads the stored credentials first. From this release on the chart never generates a key in an offline render, so the key no longer changes on its own.
 
 #### Sync errors
 
@@ -607,22 +612,109 @@ After changing the canary Secret, run `helm upgrade` to roll both deployments. I
 
 ### Restore or rotate the accounting key
 
-The accounting key never changes on its own, and the Secret the chart generates for it is immutable: Kubernetes rejects any apply that carries a different value. Restoring the original key from a backup, or deliberately replacing the key, means deleting the Secret and creating it again from a private file, then restarting the backend, which reads the key only at startup:
+The accounting key never changes on its own. A Secret the chart newly generates for it is immutable: Kubernetes rejects any apply that carries a different value. A Secret that an earlier chart generated without the immutable flag stays as it is; the chart reuses its key on every upgrade and does not add the flag. In both cases, restoring the original key from a backup, or deliberately replacing the key, means deleting the Secret and creating it again from a private file, then restarting the backend, which reads the key only at startup.
+
+The block below keeps the mutability the Secret had. It reads the live `immutable` flag before it deletes anything, and the replacement is immutable only if the Secret it replaces was. A Secret that was mutable stays mutable; a Secret that was immutable keeps rejecting any apply that carries a different key. The block never turns a mutable Secret into an immutable one.
+
+Set every variable the block uses; it stops with nothing changed if one is empty:
+
+- `KUBE_CONTEXT`, `NAMESPACE` and `FULLNAME`, as in the procedures above.
+- `ACCOUNTING_SECRET`: the Secret that holds the key now. It is `<fullname>-accounting-token-encryption` for the generated Secret, or the name in `accounting.tokenEncryption.existingSecret`.
+- `ACCOUNTING_KEY_NAME`: the data key inside that Secret, which is the value of `accounting.tokenEncryption.key` in your values. If your values do not set it, it is the chart default, `accounting-token-encryption-key`. The block has no default of its own: set the variable to the configured name in every case.
+- `ACCOUNTING_KEY_FILE`: a private file that holds the key value to install. The block only reads it.
+
+The block replaces the whole Secret, so it accepts only a Secret dedicated to this key. Before it deletes anything it lists the Secret's key names, never their values, and stops with nothing changed unless the Secret holds exactly the key named in `ACCOUNTING_KEY_NAME` and no other. If the accounting key shares a Secret with other data, first move it into a Secret of its own and point `accounting.tokenEncryption.existingSecret` at that one; see [Manage the installation Secrets yourself](#manage-the-installation-secrets-yourself).
+
+```bash
+(
+set -eu
+: "${KUBE_CONTEXT:?set the exact context}" "${NAMESPACE:?set the exact namespace}"
+: "${ACCOUNTING_SECRET:?set the accounting key Secret name}"
+: "${ACCOUNTING_KEY_NAME:?set the key name configured in accounting.tokenEncryption.key}"
+: "${ACCOUNTING_KEY_FILE:?set the private key value file}"
+: "${FULLNAME:?set the release full name}"
+test -s "$ACCOUNTING_KEY_FILE"
+umask 077
+work_dir="$(mktemp -d)"
+retain_manifest=false
+finish() {
+  if [ "$retain_manifest" = true ]; then
+    echo "Stopped while replacing Secret $ACCOUNTING_SECRET (context $KUBE_CONTEXT, namespace $NAMESPACE); it may be missing. The replacement manifest is kept in $work_dir/secret.yaml. Follow the recovery steps in the guide, then delete $work_dir." >&2
+  else
+    rm -rf "$work_dir"
+  fi
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  get deployment "$FULLNAME-backend" -o name > /dev/null
+was_immutable="$(kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  get secret "$ACCOUNTING_SECRET" -o 'jsonpath={.immutable}')"
+key_names="$(kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  get secret "$ACCOUNTING_SECRET" \
+  -o 'go-template={{range $name, $value := .data}}{{println $name}}{{end}}')"
+if [ "$key_names" != "$ACCOUNTING_KEY_NAME" ]; then
+  echo "Nothing was changed. Secret $ACCOUNTING_SECRET must hold the key $ACCOUNTING_KEY_NAME and no other key. Its key names are:" >&2
+  printf '%s\n' "$key_names" >&2
+  exit 1
+fi
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  create secret generic "$ACCOUNTING_SECRET" \
+  --from-file="$ACCOUNTING_KEY_NAME=$ACCOUNTING_KEY_FILE" \
+  --dry-run=client -o yaml > "$work_dir/mutable.yaml"
+if [ "$was_immutable" = true ]; then
+  kubectl patch --local -f "$work_dir/mutable.yaml" --type merge \
+    -p '{"immutable":true}' -o yaml > "$work_dir/secret.yaml"
+  echo "The Secret was immutable; the replacement is immutable too."
+else
+  cp "$work_dir/mutable.yaml" "$work_dir/secret.yaml"
+  echo "The Secret was mutable; the replacement stays mutable."
+fi
+test -s "$work_dir/secret.yaml"
+retain_manifest=true
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  delete secret "$ACCOUNTING_SECRET"
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  create -f "$work_dir/secret.yaml"
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  get secret "$ACCOUNTING_SECRET" -o name > /dev/null
+retain_manifest=false
+kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+  rollout restart "deployment/$FULLNAME-backend"
+)
+```
+
+Everything is prepared before the delete: the block stops with nothing changed if a variable is empty, the key file is missing or empty, the backend Deployment or the Secret is not found, or the Secret does not hold exactly the configured key. The replacement manifest is built in a private directory, so the key appears neither on a command line nor in the terminal, and the file in `ACCOUNTING_KEY_FILE` is never changed or deleted. Because the block reads the flag from the live Secret, it cannot recreate a Secret that no longer exists; to supply one, see [Manage the installation Secrets yourself](#manage-the-installation-secrets-yourself).
+
+If the block stops before it attempts the delete, it removes the private directory. From just before the delete until the new Secret is confirmed to exist, it keeps the prepared manifest whatever stops it: an interrupt, a termination, a failed delete or a failed create. It then prints the path of the retained `secret.yaml`. That file holds the key, in a directory only your user can read, and keeping it is safer than removing the only prepared copy after the Secret is gone. Once the new Secret is confirmed, the block removes the directory; if only the final restart fails, run that `rollout restart` command again.
+
+When the block reports a retained manifest, check whether the Secret exists:
 
 ```bash
 kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
   --namespace "${NAMESPACE:?set the exact namespace}" \
-  delete secret "${ACCOUNTING_SECRET:?set the accounting key Secret name}"
+  get secret "${ACCOUNTING_SECRET:?set the accounting key Secret name}" -o name
+```
+
+If it exists, run the block above again; it replaces the Secret from `ACCOUNTING_KEY_FILE` as before. If it is not found, create it from the retained manifest and restart the backend. Set `RETAINED_MANIFEST` to the path the block printed:
+
+```bash
 kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
   --namespace "${NAMESPACE:?set the exact namespace}" \
-  create secret generic "${ACCOUNTING_SECRET:?set the accounting key Secret name}" \
-  --from-file=accounting-token-encryption-key="${ACCOUNTING_KEY_FILE:?set the private key value file}"
+  create -f "${RETAINED_MANIFEST:?set the retained secret.yaml path the block printed}"
 kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
   --namespace "${NAMESPACE:?set the exact namespace}" \
   rollout restart "deployment/${FULLNAME:?set the release full name}-backend"
 ```
 
-`ACCOUNTING_SECRET` is `<fullname>-accounting-token-encryption` for the generated Secret, or the name in `accounting.tokenEncryption.existingSecret`. A restored original key makes the stored accounting provider credentials readable again. A new key cannot decrypt them, so every accounting provider integration stops working. **Disconnect** may fail as well, because it reads the stored credentials first. Contact Noves support to reset each integration so that it can be connected again; rotate the key only when you have planned for that. The chart does not detect a lost accounting Secret. If the generated Secret is deleted, the next `helm upgrade` creates a new key.
+In both cases, delete the retained directory afterwards.
+
+A restored original key makes the stored accounting provider credentials readable again. A new key cannot decrypt them, so every accounting provider integration stops working. **Disconnect** may fail as well, because it reads the stored credentials first. Contact Noves support to reset each integration so that it can be connected again; rotate the key only when you have planned for that. The chart does not detect a lost accounting Secret. If the generated Secret is deleted, the next `helm upgrade` creates a new key in a new immutable Secret.
+
+After the block has replaced the key of a generated Secret, run the installation's normal `helm upgrade`, with the chart version and values it already uses, so that the newest Helm revision records the key now in the cluster. Earlier revisions still hold the previous key and remain unsafe: a `helm rollback` to one of them writes that key back over a mutable Secret, even when the rollback succeeds, and fails against an immutable one. Do not roll back across a key change. A Secret named in `accounting.tokenEncryption.existingSecret` is not rendered by the chart, so the revisions that use it hold no key; a rollback to a revision from before you set that value makes the backend use the generated Secret again, with the key that revision stored.
+
+A rollback or downgrade can also be rejected because the earlier manifest omits the immutable flag that the live Secret has. That applies to every immutable accounting Secret, whether a new installation generated it or an upgrade generated it after the earlier one was lost. Replacing the key does not get past it: the Secret would have to be recreated without the flag and with the same key. Regenerating a Secret also changes the key. A new installation has no earlier revision, but an upgrade that regenerated the Secret does, and those earlier revisions can contain a different key; removing the immutable flag does not make a rollback to them safe. This compatibility note concerns only a chart downgrade that keeps the current key.
 
 
 ## 5. Write the values file
@@ -760,7 +852,7 @@ any node uses global mode. The top-level `m2mIndexing.existingSecret` is require
 
 ## 6. Render and install
 
-Render before changing the cluster. `--dry-run=server` lets the render read the namespace, which the chart needs to decide whether its Secrets already exist; it applies nothing:
+Render before changing the cluster. `--dry-run=server` lets the render read the cluster, which the chart needs to decide whether its Secrets already exist; it applies nothing:
 
 ```bash
 helm template noves-canton-data-app ./chart/noves-canton-data-app \
@@ -872,8 +964,8 @@ KEK; see the [Security model](security.md#installation-credential-secrets).
 | Init container `installation-secrets` fails | Read its log; the named Secret key must hold the base64 encoding of 32 bytes (44 characters, no newline) |
 | `helm upgrade` reports a missing installation KEK | Re-apply the backed-up `<release>-installation-kek` Secret; never let the chart generate a replacement for a database you keep |
 | Backend exits after logging `Installation key store failed closed` | The KEK it was given does not decrypt the installation credential in the database. Restore the original KEK: [Recover from a KEK generated by mistake](#recover-from-a-kek-generated-by-mistake). Only if no copy of it exists, follow [Recover when the original KEK is lost](#recover-when-the-original-kek-is-lost) |
-| Argo CD sync or `kubectl apply` fails with ``field is immutable when `immutable` is set`` on the KEK or accounting Secret | An offline render tried to replace a key and Kubernetes refused; the live key is intact. Do not delete the Secret. Follow [Argo CD and helm template](#argo-cd-and-helm-template) |
-| Render fails with `Refusing to generate secrets` | The render could not read the namespace. For `helm install`, create the namespace first; for `helm template` or Argo CD, set the three `existingSecret` values it lists: [Argo CD and helm template](#argo-cd-and-helm-template) |
+| Argo CD sync or `kubectl apply` fails with ``field is immutable when `immutable` is set`` on the KEK or accounting Secret | An apply tried to change an immutable Secret and Kubernetes refused; the live key is intact. Do not delete the Secret or change its key to make the apply pass. If an offline render of an earlier chart tried to replace a key, follow [Argo CD and helm template](#argo-cd-and-helm-template). On the accounting Secret, a rollback or downgrade causes the same error when its revision holds another key or its manifest omits the immutable flag: see [Restore or rotate the accounting key](#restore-or-rotate-the-accounting-key) |
+| Render fails with `Refusing to generate secrets` | The render had no cluster access, as with `helm template`, `--dry-run=client` and Argo CD. Set the `existingSecret` values it lists: [Argo CD and helm template](#argo-cd-and-helm-template). To preview a Helm install or upgrade, use `--dry-run=server` |
 | Accounting provider integration stops refreshing or exporting after a key change | The accounting key differs from the one that encrypted the stored credentials. Restore the original key from a backup. If none exists, contact Noves support to reset the integration so that it can be connected again: [Restore or rotate the accounting key](#restore-or-rotate-the-accounting-key) |
 | M2M indexing disabled or stale | Read `/api/v2/capture/status`; verify the M2M indexing Secret, token subject, Canton user, and its exact rights |
 | Browser login loops | Compare the Auth0 callback, logout, origin, audience, and `oidc.appUrl` values |

@@ -153,7 +153,7 @@ kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
   apply --dry-run=server -f - >/dev/null
 ```
 
-`--dry-run=server` lets the render read the namespace and applies nothing. The chart needs that to decide whether its Secrets already exist; a plain `helm template` stops with `Refusing to generate secrets` unless you manage the three Secrets yourself, as described in [Argo CD and helm template](helm.md#argo-cd-and-helm-template). The rendered manifests contain Secret values, so the output is discarded.
+`--dry-run=server` lets the render read the cluster and applies nothing. The chart needs that to decide whether its Secrets already exist; a plain `helm template` stops with `Refusing to generate secrets` unless you manage the three Secrets yourself, as described in [Argo CD and helm template](helm.md#argo-cd-and-helm-template). The rendered manifests contain Secret values, so the output is discarded.
 
 Confirm that the rendered StatefulSet names the recorded claim:
 

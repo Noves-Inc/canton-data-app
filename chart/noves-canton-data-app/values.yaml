@@ -198,17 +198,19 @@ backup:
 # base64 encoding of 32 random bytes (44 characters, no newline), for example the output of:
 # openssl rand -base64 32 | tr -d '\n'
 #
-# The chart generates a value only when Helm can read the release namespace and finds no Secret there.
+# The chart generates a value only when Helm reads the cluster and finds no Secret for it. helm install
+# and helm upgrade do, also with --create-namespace into a namespace that does not exist yet.
 # helm template, client-side dry runs and Argo CD render without cluster access and would
 # produce new random keys on every render, so those renders fail unless all three existingSecret
-# values are set. helm install into a namespace that does not exist yet fails the same way: create
-# the namespace first. See "Argo CD and helm template" in docs/helm.md.
+# values are set. See "Argo CD and helm template" in docs/helm.md.
 
 # Key that encrypts the accounting provider credentials stored in the database. Read by the backend as
-# ACCOUNTING_TOKEN_ENCRYPTION_KEY. The generated Secret is immutable, kept on uninstall and reused on
-# every upgrade; back it up with the database. A different key cannot decrypt the stored credentials:
-# restoring or rotating it means deleting and recreating the Secret and restarting the backend, and a
-# new key requires reconnecting every accounting integration.
+# ACCOUNTING_TOKEN_ENCRYPTION_KEY. The generated Secret is kept on uninstall and reused on every
+# upgrade; back it up with the database. A newly generated Secret is immutable. A Secret that already
+# exists keeps the mutability it has: an upgrade reuses its key and does not add the immutable flag.
+# A different key cannot decrypt the stored credentials: restoring or rotating it means deleting and
+# recreating the Secret and restarting the backend, and a new key requires reconnecting every
+# accounting integration.
 accounting:
   tokenEncryption:
     existingSecret: ""
