@@ -40,6 +40,7 @@ included.
 
 ## Install
 
+- [Read the 4.2.12 upgrade notes](docs/release-notes-helm-secret-safety.md), including the required Argo CD migration before syncing the new chart.
 - [Install with Helm](docs/helm.md) if you use Kubernetes.
 - [Install with Docker Compose](docs/docker-compose.md) if you use Docker
 Compose.
@@ -69,7 +70,7 @@ For Helm, create the Secrets and values described in the guide, then run:
 
 helm upgrade --install noves-canton-data-app \
   oci://ghcr.io/noves-inc/charts/noves-canton-app \
-  --version 4.2.11 \
+  --version 4.2.12 \
   --kube-context "$KUBE_CONTEXT" \
   --namespace validator \
   --values enterprise-values.yaml
