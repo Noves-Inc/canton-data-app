@@ -54,6 +54,10 @@ Kubernetes values contain only Secret names. Store Secret values in your normal 
 
 If you're choosing an accounting provider integration (Quickbooks or Xero), Helm generates the installation's `ACCOUNTING_TOKEN_ENCRYPTION_KEY` unless `accounting.tokenEncryption.existingSecret` names an operator-managed Secret. Helm retains the generated Secret during uninstall and reuses its value during upgrades. Back it up with the database. A replacement key cannot decrypt accounting provider credentials stored with the old key.
 
+A newly generated accounting Secret is immutable, so no apply can replace the key. That includes one generated during an upgrade after the earlier Secret was lost. A Secret that an earlier chart generated without the immutable flag keeps that state: the chart reuses its key on every upgrade and does not add the flag. Restoring the original key, or deliberately rotating it, means deleting and recreating the Secret and restarting the backend, and the documented procedure keeps the mutability the Secret had; a new key cannot decrypt the stored provider credentials, and the integrations then need a reset by Noves support before they can be connected again. Rollback across an accounting key change is not safe: earlier Helm revisions hold the earlier key, and a rollback can write it back over a mutable Secret even when it succeeds. See [Restore or rotate the accounting key](helm.md#restore-or-rotate-the-accounting-key).
+
+Helm generates the accounting key, the installation KEK and the canary capability only when it reads the cluster, as `helm install` and `helm upgrade` do. `helm template`, client-side dry runs and Argo CD render without cluster access and would produce new random keys on every render, so the chart stops those renders unless all three Secrets are operator-managed. See [Argo CD and helm template](helm.md#argo-cd-and-helm-template).
+
 The Compose installer applies the same rule in `.state/accounting.env`: it generates one 32-byte base64 key on first use, sets mode `0600`, and reuses the file on later runs. A manual Compose installation must create that file before starting the backend. Back it up with the database and never regenerate it during an upgrade.
 
 ### Installation credential secrets
@@ -65,9 +69,11 @@ Each installation has its own credential for account features: a signing key tha
 | Installation key-encryption key (KEK) | Encrypts the installation's private signing key in the database | backend only | Generated once, kept on uninstall, never regenerated |
 | Canary capability | Lets the frontend run its server-side health check against the backend during enrollment | frontend and backend, never sent to browsers | Reused on upgrade, replaced on every reinstall |
 
-Helm and the Compose installer generate both; no configuration is required. Each value is the base64 encoding of 32 random bytes (44 characters, no newline), delivered to the application as a read-only file.
+Helm and the Compose installer generate both; no configuration is required when Helm installs against the cluster. Offline renderers such as Argo CD need operator-managed Secrets, as described above. Each value is the base64 encoding of 32 random bytes (44 characters, no newline), delivered to the application as a read-only file.
 
 **Back up the KEK together with the database, and restore them together.** Keep the Helm KEK Secret (generated or operator-managed), or Compose's `.state/installation-kek` and `.state/installation-kek.created`, with that backup. The backend refuses to start if it cannot decrypt the installation credential in the database. Generating a new KEK cannot repair this: restore the original value. Follow the [Helm recovery procedure](helm.md#recover-from-a-kek-generated-by-mistake) or the [Compose recovery guidance](docker-compose.md#installation-credential-secrets).
+
+If the original KEK is lost for good, with no backup and no other copy, the stored installation identity cannot be recovered. The fallback removes only that identity and lets the node enroll again as a new installation; the rest of the database stays intact, and account features return once the new enrollment is active. With Helm the procedure also deletes the failed backend Deployment, so that the chart records the replacement KEK. Follow [Recover when the original KEK is lost](helm.md#recover-when-the-original-kek-is-lost) for Helm or the [same procedure for Compose](docker-compose.md#recover-when-the-original-kek-is-lost).
 
 Do not start a copy of a database and its KEK as a second, simultaneously running installation. Both copies would hold the same installation credential. A new installation starts from its own empty database and enrolls on its own.
 

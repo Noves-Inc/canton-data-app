@@ -145,17 +145,23 @@ Render and ask the Kubernetes API to validate the resources:
 
 ```bash
 helm template noves-canton-data-app ./chart/noves-canton-data-app \
+  --kube-context "$KUBE_CONTEXT" \
   --namespace "$NAMESPACE" \
+  --dry-run=server \
   --values migration-values.yaml |
 kubectl --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
-  apply --dry-run=server -f -
+  apply --dry-run=server -f - >/dev/null
 ```
+
+`--dry-run=server` lets the render read the cluster and applies nothing. The chart needs that to decide whether its Secrets already exist; a plain `helm template` stops with `Refusing to generate secrets` unless you manage the three Secrets yourself, as described in [Argo CD and helm template](helm.md#argo-cd-and-helm-template). The rendered manifests contain Secret values, so the output is discarded.
 
 Confirm that the rendered StatefulSet names the recorded claim:
 
 ```bash
 helm template noves-canton-data-app ./chart/noves-canton-data-app \
+  --kube-context "$KUBE_CONTEXT" \
   --namespace "$NAMESPACE" \
+  --dry-run=server \
   --values migration-values.yaml |
 grep -A2 'persistentVolumeClaim:'
 ```

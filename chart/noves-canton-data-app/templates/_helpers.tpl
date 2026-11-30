@@ -248,6 +248,48 @@ Secret when existingSecret is set, otherwise the one the chart generates.
 {{- end -}}
 
 {{/*
+Render-scoped state shared by every template of one render. It lives in .Release, which only Helm
+fills: a values file, --set and --skip-schema-validation cannot pre-seed it, so no operator setting can
+impersonate the cluster probe or the computed secret values below.
+*/}}
+{{- define "cda.renderState" -}}
+{{- if not (hasKey .Release "cdaRenderState") -}}
+{{- $_ := set .Release "cdaRenderState" dict -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when this render received cluster state for the release namespace, "false" otherwise.
+
+A lookup by name answers with an empty map both for an object that is absent and for a renderer that
+has no cluster access at all (helm template, Argo CD's repo server, helm lint, client-side dry runs).
+The two are told apart by listing the Secrets of the release namespace. A renderer with cluster access
+always gets a SecretList object back (apiVersion, kind, metadata, items), also when the list holds no
+item; a renderer without cluster access gets an empty map. So the answer is the truthiness of the
+response object itself, never of its items: an empty namespace is readable. A namespace that does not
+exist yet is readable as well, because the API server answers a namespaced list there with an empty
+SecretList. That is what helm install --create-namespace renders against, and it generates the Secrets
+like any other new installation. A caller that is forbidden to list Secrets gets Helm's own lookup
+error instead. The probe has no values override and is memoized once per render.
+*/}}
+{{- define "cda.clusterReadable" -}}
+{{- include "cda.renderState" . -}}
+{{- if not (hasKey .Release.cdaRenderState "clusterReadable") -}}
+{{- $_ := set .Release.cdaRenderState "clusterReadable" (not (empty (lookup "v1" "Secret" .Release.Namespace ""))) -}}
+{{- end -}}
+{{- .Release.cdaRenderState.clusterReadable | toString -}}
+{{- end -}}
+
+{{/*
+Secret the backend reads ACCOUNTING_TOKEN_ENCRYPTION_KEY from: the operator-managed Secret when
+existingSecret is set, otherwise the one the chart generates. Unlike the installation Secrets, the
+generated name is not reserved: existingSecret may name it, which earlier guides showed.
+*/}}
+{{- define "cda.accountingTokenSecretName" -}}
+{{- default (printf "%s-accounting-token-encryption" (include "cda.fullname" .)) .Values.accounting.tokenEncryption.existingSecret -}}
+{{- end -}}
+
+{{/*
 Name of a chart-generated installation Secret: "<fullname>-<suffix>" when that fits the 63-character
 limit of a DNS label, otherwise the fullname truncated so that "<base>-<hash>-<suffix>" is exactly
 within it. The 8-character hash is of the full fullname, so the name is stable across renders and two
@@ -266,15 +308,26 @@ lookups and the reserved-name rules) goes through this helper. Arguments: dict w
 {{- end -}}
 
 {{/*
-The Secret data values (base64 of the 44-character text) of the installation Secrets, as YAML with
-keys "kek" and "canary", plus "kekGenerated" when this render created a new KEK. An operator-managed
-Secret contributes its value whenever lookup can read it, so its KEK checksum guards it the same way and
-its canary checksum rolls both Deployments when it changes; the key is absent otherwise.
+The Secret data values (base64 of the 44-character text) of the three per-installation secrets, as
+YAML with keys "kek", "canary" and "accounting", plus "kekGenerated" when this render created a new
+KEK and "accountingImmutable", which says whether the generated accounting Secret is rendered with
+immutable: true. An operator-managed Secret contributes its value whenever lookup can read it, so its KEK checksum
+guards it the same way and its canary checksum rolls both Deployments when it changes; the key is
+absent otherwise. Every lookup of the chart lives in this file, so a test harness can substitute them
+in one place.
 
-The value is computed once per render and memoized in .Values, so the Secret templates and the pod
-checksum annotations all see the same random value; computing it per template would give each a
-different one. The pod templates carry a checksum of each value, so a regenerated canary or a restored
-KEK recreates the pods that copied the previous value.
+The value is computed once per render and memoized in the render state, so the Secret templates and
+the pod checksum annotations all see the same random value; computing it per template would give each
+a different one. The pod templates carry a checksum of the KEK and the canary, so a regenerated canary
+or a restored KEK recreates the pods that copied the previous value.
+
+Generation rule, for all three. A value is generated only when the render received cluster state
+(cda.clusterReadable) and found no Secret for that role. A renderer without cluster state would
+otherwise create new random keys on every render: Argo CD would replace the accounting key and the
+canary on each sync and present a new KEK each time. So when the render has no cluster state, every
+role that has neither a Secret found by lookup nor an existingSecret is collected, and the render fails
+once, naming all of the missing settings. A Secret that lookup did find is reused even when the probe
+answers "false".
 
 KEK rules. They apply to the chart-generated Secret and to an operator-managed one alike, so moving
 between them, or between operator Secrets or keys, is accepted only when the value stays the same. The
@@ -290,16 +343,37 @@ A live backend that names no KEK Secret has never had one, so the value is gener
 
 Canary rules. The capability carries no stored state: lookup reuses it, and a missing Secret or key
 gets a new value.
+
+Accounting rules. The key encrypts the accounting-provider credentials stored in the database. A
+Secret found by lookup is reused byte for byte. A Secret that exists without its configured key is a
+render failure, for the generated and the operator-managed Secret alike: generating a value there
+would replace the key those credentials were encrypted with. There is no lost-Secret detection and no
+rotation: a missing generated Secret on a readable namespace gets a new key.
+
+Accounting immutability. The generated Secret is rendered with immutable: true only when no live
+Secret was found, which is a new generation, or when the live Secret already is immutable. A live
+Secret that is mutable (the field absent or false, as every chart up to 4.2.7 created it) is rendered
+without the field, so an upgrade leaves the object as it is and a later rollback to such a chart does
+not have to unset a flag Kubernetes never lets go of. The field is never rendered as false, so an
+immutable Secret is never downgraded. The decision is memoized with the values, from the same lookup.
 */}}
 {{- define "cda.installationSecretValues" -}}
 {{- include "cda.installationDefaults" . -}}
-{{- if not (hasKey .Values "__installationSecretValues") -}}
+{{- include "cda.renderState" . -}}
+{{- if not (hasKey .Release.cdaRenderState "secretValues") -}}
 {{- $values := dict -}}
 {{- $kekName := include "cda.installationKekSecretName" . -}}
 {{- $key := .Values.installation.kek.key -}}
 {{- $backendName := printf "%s-backend" (include "cda.fullname" .) -}}
+{{- $canaryName := include "cda.installationCanarySecretName" . -}}
+{{- $accountingName := include "cda.accountingTokenSecretName" . -}}
+{{- $accountingKey := .Values.accounting.tokenEncryption.key -}}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $kekName -}}
 {{- $backend := lookup "apps/v1" "Deployment" .Release.Namespace $backendName -}}
+{{- $canaryExisting := lookup "v1" "Secret" .Release.Namespace $canaryName -}}
+{{- $accountingExisting := lookup "v1" "Secret" .Release.Namespace $accountingName -}}
+{{- /* Stored-state failures come first: they describe a Secret that must be restored, which no
+existingSecret setting repairs. */ -}}
 {{- if $existing -}}
 {{- $value := index ($existing.data | default dict) $key | default "" -}}
 {{- if not $value -}}
@@ -312,15 +386,43 @@ gets a new value.
 {{- $_ := set $values "kek" $value -}}
 {{- else if or (dig "spec" "template" "metadata" "annotations" "noves.fi/installation-kek-secret" "" $backend) (dig "spec" "template" "metadata" "annotations" "checksum/installation-kek" "" $backend) -}}
 {{- fail (printf "Secret %s is missing, but backend %s already uses an installation KEK. Generating a new KEK or dropping its checksum would leave the database's installation credential unusable or unguarded: restore the backed-up Secret %s." $kekName $backendName $kekName) -}}
-{{- else if not .Values.installation.kek.existingSecret -}}
+{{- end -}}
+{{- if $accountingExisting -}}
+{{- $value := index ($accountingExisting.data | default dict) $accountingKey | default "" -}}
+{{- if not $value -}}
+{{- fail (printf "Secret %s exists without key %s. The accounting token-encryption key is never regenerated, because a new key cannot decrypt the accounting-provider credentials stored in the database: restore the original value into that key, or set accounting.tokenEncryption.key to the key that holds it." $accountingName $accountingKey) -}}
+{{- end -}}
+{{- $_ := set $values "accounting" $value -}}
+{{- end -}}
+{{- /* A new generation is immutable, an immutable live Secret stays immutable, a mutable one stays mutable. */ -}}
+{{- $_ := set $values "accountingImmutable" (or (not $accountingExisting) (eq (dig "immutable" false $accountingExisting | toString) "true")) -}}
+{{- /* Everything this render would have to generate. */ -}}
+{{- $generate := dict -}}
+{{- if and (not $existing) (not .Values.installation.kek.existingSecret) -}}
+{{- $_ := set $generate "kek" "installation.kek.existingSecret" -}}
+{{- end -}}
+{{- if and (not $canaryExisting) (not .Values.installation.canary.existingSecret) -}}
+{{- $_ := set $generate "canary" "installation.canary.existingSecret" -}}
+{{- end -}}
+{{- if and (not $accountingExisting) (not .Values.accounting.tokenEncryption.existingSecret) -}}
+{{- $_ := set $generate "accounting" "accounting.tokenEncryption.existingSecret" -}}
+{{- end -}}
+{{- if and $generate (ne (include "cda.clusterReadable" .) "true") -}}
+{{- $missing := list -}}
+{{- range $role := list "kek" "canary" "accounting" -}}
+{{- with get $generate $role -}}
+{{- $missing = append $missing . -}}
+{{- end -}}
+{{- end -}}
+{{- fail (printf "Refusing to generate secrets, because this render received no cluster state for namespace %s and so cannot tell a new installation from an existing one. helm template, Argo CD and client-side dry runs render without cluster state and would generate new random keys on every render. Create the Secrets yourself and set each of these values to its Secret name: %s. If the database already contains data, reuse the existing key values; never generate new keys for it. helm install and helm upgrade read the cluster and generate or reuse the Secrets themselves; preview them with --dry-run=server. See the section \"Argo CD and helm template\" of docs/helm.md: https://github.com/Noves-Inc/canton-data-app/blob/master/docs/helm.md#argo-cd-and-helm-template" .Release.Namespace (join ", " $missing)) -}}
+{{- end -}}
+{{- if hasKey $generate "kek" -}}
 {{- $_ := set $values "kek" (randBytes 32 | b64enc) -}}
 {{- $_ := set $values "kekGenerated" true -}}
 {{- end -}}
-{{- $canaryName := include "cda.installationCanarySecretName" . -}}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace $canaryName -}}
 {{- $value := "" -}}
-{{- if $existing -}}
-{{- $value = index ($existing.data | default dict) .Values.installation.canary.key | default "" -}}
+{{- if $canaryExisting -}}
+{{- $value = index ($canaryExisting.data | default dict) .Values.installation.canary.key | default "" -}}
 {{- end -}}
 {{- if not .Values.installation.canary.existingSecret -}}
 {{- $value = $value | default (randBytes 32 | b64enc) -}}
@@ -328,9 +430,12 @@ gets a new value.
 {{- if $value -}}
 {{- $_ := set $values "canary" $value -}}
 {{- end -}}
-{{- $_ := set .Values "__installationSecretValues" $values -}}
+{{- if hasKey $generate "accounting" -}}
+{{- $_ := set $values "accounting" (randBytes 32 | b64enc) -}}
 {{- end -}}
-{{- toYaml (get .Values "__installationSecretValues") -}}
+{{- $_ := set .Release.cdaRenderState "secretValues" $values -}}
+{{- end -}}
+{{- toYaml .Release.cdaRenderState.secretValues -}}
 {{- end -}}
 
 {{/*

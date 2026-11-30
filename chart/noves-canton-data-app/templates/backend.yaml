@@ -167,7 +167,7 @@ spec:
             - name: ACCOUNTING_TOKEN_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ default (printf "%s-accounting-token-encryption" (include "cda.fullname" .)) .Values.accounting.tokenEncryption.existingSecret }}
+                  name: {{ include "cda.accountingTokenSecretName" . }}
                   key: {{ .Values.accounting.tokenEncryption.key }}
             {{- if eq .Values.exports.storage "s3" }}
             - name: EXPORTS_S3_BUCKET

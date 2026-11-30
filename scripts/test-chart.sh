@@ -2,9 +2,13 @@
 set -euo pipefail
 
 # Chart render contracts. Everything here is client-side: KUBECONFIG points at an empty file, so neither
-# helm lint nor helm template can reach a cluster, and lookup always answers "not found". The lookup
-# harness below substitutes a fake cluster state for the two Secret lookups and the backend Deployment
-# lookup to exercise the reuse, restore and fail-closed branches that a plain render cannot reach.
+# helm lint nor helm template can reach a cluster, and lookup always answers "not found". That is the
+# state of helm template and of Argo CD's repo server, and offline_secret_contracts pins what the chart
+# does there, on the unmodified chart. Every other contract needs cluster state, which the lookup
+# harness below supplies: a chart copy whose lookups (the Secret list probe, the three Secrets and the
+# backend Deployment) read a fake cluster state from a file. render and expect_render_failure put the
+# unmodified chart behind a harness whose Secret list is a valid, empty SecretList, which is what helm
+# install sees on a fresh namespace and on one that --create-namespace has yet to create.
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 chart="$root/chart/noves-canton-data-app"
@@ -28,10 +32,26 @@ oidc:
     audience: https://canton.network.global
 EOF
 
+# Sets resolved_chart to a chart copy behind the lookup harness. A directory that already is a harness
+# (it has lookup-state.yaml) is used as it is. The unmodified chart gets one shared copy whose namespace
+# is readable and empty; any other chart directory gets its own.
+readable_chart=""
+online_chart() {
+  if [[ -f "$1/lookup-state.yaml" ]]; then
+    resolved_chart="$1"
+  elif [[ "$1" == "$chart" ]]; then
+    [[ -n "$readable_chart" ]] || readable_chart="$(readable_harness "$chart")" || fail "lookup harness could not be built"
+    resolved_chart="$readable_chart"
+  else
+    resolved_chart="$(readable_harness "$1")" || fail "lookup harness could not be built"
+  fi
+}
+
 render() {
-  local target="$1" chart_dir="$2"
+  local target="$1" resolved_chart
+  online_chart "$2"
   shift 2
-  helm template cda "$chart_dir" --namespace cda-test --values "$values" "$@" >"$target"
+  helm template cda "$resolved_chart" --namespace cda-test --values "$values" "$@" >"$target"
 }
 
 # Runs a Python assertion block against a rendered manifest. The block sees `docs` (all objects),
@@ -69,9 +89,170 @@ exec(os.fdopen(3).read())
 PY
 }
 
+# What a renderer without cluster state gets from the unmodified chart: helm template and Argo CD.
+# It must never generate a key, because every render would generate a different one.
+offline_secret_contracts() {
+  local output="$scratch/offline-failure.out" stdout="$scratch/offline-stdout.yaml"
+  local -a settings=(installation.kek.existingSecret installation.canary.existingSecret accounting.tokenEncryption.existingSecret)
+  local -a managed=(
+    --set installation.kek.existingSecret=operator-kek
+    --set installation.canary.existingSecret=operator-canary
+    --set accounting.tokenEncryption.existingSecret=operator-accounting
+  )
+  local setting selected needle example
+  offline() { helm template cda "$chart" --namespace cda-test --values "$values" "$@"; }
+
+  if offline >"$stdout" 2>"$output"; then
+    fail "[offline-default] a renderer without cluster state generated fresh secrets"
+  fi
+  [[ ! -s "$stdout" ]] || fail "[offline-default] a failed render still emitted manifests"
+  for setting in "${settings[@]}"; do
+    grep -Fq "$setting" "$output" || { cat "$output" >&2; fail "[offline-default] the failure does not list $setting"; }
+  done
+  [[ "$(grep -o 'Refusing to generate secrets' "$output" | wc -l | tr -d ' ')" == 1 ]] ||
+    { cat "$output" >&2; fail "[offline-default] expected exactly one aggregate failure"; }
+  for needle in 'no cluster state for namespace cda-test' 'helm template' 'Argo CD' 'new random keys on every render' \
+    'reuse the existing key values' '--dry-run=server' \
+    'https://github.com/Noves-Inc/canton-data-app/blob/master/docs/helm.md#argo-cd-and-helm-template'; do
+    grep -Fq -- "$needle" "$output" || { cat "$output" >&2; fail "[offline-default] the failure does not explain: $needle"; }
+  done
+  # An offline render says nothing about whether the namespace exists, and helm install
+  # --create-namespace is supported: the failure must not blame a missing namespace, name a bootstrap
+  # object, or present creating the namespace as the fix.
+  for needle in 'kube-root-ca' 'ConfigMap' 'create namespace' 'create the namespace' 'does not exist' 'create it first'; do
+    ! grep -Fiq -- "$needle" "$output" ||
+      { cat "$output" >&2; fail "[offline-default] the failure blames the namespace: $needle"; }
+  done
+  # The section the failure sends operators to exists in the guide.
+  grep -Fxq '### Argo CD and helm template' "$root/docs/helm.md" ||
+    fail "[offline-default] docs/helm.md has no 'Argo CD and helm template' section"
+  # So does the section the backend's fail-closed log links to, and its Compose counterpart.
+  grep -Fxq '### Recover when the original KEK is lost' "$root/docs/helm.md" ||
+    fail "[offline-default] docs/helm.md has no 'Recover when the original KEK is lost' section"
+  grep -Fxq '#### Recover when the original KEK is lost' "$root/docs/docker-compose.md" ||
+    fail "[offline-default] docs/docker-compose.md has no 'Recover when the original KEK is lost' section"
+
+  # Each role is judged on its own: the failure lists exactly the settings that are still empty.
+  for selected in "${settings[@]}"; do
+    if offline --set "$selected=operator-secret" >"$stdout" 2>"$output"; then
+      fail "[offline-partial] rendered with only $selected set"
+    fi
+    for setting in "${settings[@]}"; do
+      if [[ "$setting" == "$selected" ]]; then
+        ! grep -Fq "$setting" "$output" || fail "[offline-partial] $setting is set but listed as missing"
+      else
+        grep -Fq "$setting" "$output" || fail "[offline-partial] $setting is not listed with only $selected set"
+      fi
+    done
+    local -a others=()
+    for setting in "${settings[@]}"; do
+      [[ "$setting" == "$selected" ]] || others+=(--set "$setting=operator-secret-${#others[@]}")
+    done
+    if offline "${others[@]}" >"$stdout" 2>"$output"; then
+      fail "[offline-partial] rendered with $selected empty"
+    fi
+    for setting in "${settings[@]}"; do
+      if [[ "$setting" == "$selected" ]]; then
+        grep -Fq "$setting" "$output" || fail "[offline-partial] $setting is the only empty setting but is not listed"
+      else
+        ! grep -Fq "$setting" "$output" || fail "[offline-partial] $setting is set but listed as missing"
+      fi
+    done
+  done
+
+  # The probe has no override. The schema rejects internal state as values, and without the schema
+  # neither a value nor a pre-seeded memo makes an offline render generate or adopt a key.
+  cat >"$scratch/forged-values.yaml" <<'YAML'
+__clusterReadable: true
+__installationSecretValues:
+  kek: Zm9yZ2VkLWtlaw==
+  canary: Zm9yZ2VkLWNhbmFyeQ==
+  accounting: Zm9yZ2VkLWFjY291bnRpbmc=
+cdaRenderState:
+  clusterReadable: true
+  secretValues:
+    kek: Zm9yZ2VkLWtlaw==
+YAML
+  if offline --values "$scratch/forged-values.yaml" >"$stdout" 2>"$output"; then
+    fail "[offline-override] the schema accepted internal render state as values"
+  fi
+  if offline --skip-schema-validation --values "$scratch/forged-values.yaml" >"$stdout" 2>"$output"; then
+    fail "[offline-override] values overrode the cluster probe"
+  fi
+  grep -Fq 'Refusing to generate secrets' "$output" || { cat "$output" >&2; fail "[offline-override] unexpected failure"; }
+  [[ ! -s "$stdout" ]] || fail "[offline-override] a failed render still emitted manifests"
+
+  # helm lint renders without a cluster too. Lint turns a template failure into a note and applies
+  # nothing, so it passes; it must still say why a real render would stop, and say nothing once the
+  # three Secrets are operator-managed.
+  helm lint "$chart" --values "$values" >"$output" 2>&1 || { cat "$output" >&2; fail "[offline-lint] helm lint"; }
+  grep -Fq 'Refusing to generate secrets' "$output" || { cat "$output" >&2; fail "[offline-lint] lint does not report the refusal"; }
+  helm lint "$chart" --values "$values" "${managed[@]}" >"$output" 2>&1 ||
+    { cat "$output" >&2; fail "[offline-lint] helm lint with operator-managed Secrets"; }
+  ! grep -Fq 'Refusing to generate secrets' "$output" || fail "[offline-lint] lint reports a refusal although nothing is generated"
+
+  # With all three Secrets operator-managed the render holds no random value: two renders are identical.
+  offline "${managed[@]}" >"$scratch/offline-one.yaml"
+  offline "${managed[@]}" >"$scratch/offline-two.yaml"
+  cmp "$scratch/offline-one.yaml" "$scratch/offline-two.yaml" || fail "[offline-managed] repeated manifests differ"
+  assert_render "$scratch/offline-one.yaml" offline-managed <<'PY'
+check([d["metadata"]["name"] for d in docs if d.get("kind") == "Secret"] == [],
+      "an offline render with operator-managed Secrets must render no Secret")
+backend = pod("backend")
+annotations = backend["metadata"]["annotations"]
+check(annotations["noves.fi/installation-kek-secret"] == "operator-kek", "KEK marker names the operator Secret")
+check(not any(k.startswith("checksum/installation-") for k in annotations),
+      "values an offline render cannot read must not be checksummed")
+main = [c for c in backend["spec"]["containers"] if c["name"] == "backend"][0]
+refs = [e["valueFrom"]["secretKeyRef"] for e in main["env"] if e["name"] == "ACCOUNTING_TOKEN_ENCRYPTION_KEY"]
+check(refs == [{"name": "operator-accounting", "key": "accounting-token-encryption-key"}], f"accounting key reference {refs}")
+sources = {v["name"]: v for v in backend["spec"]["volumes"]}["installation-secret-sources"]["projected"]["sources"]
+check([s["secret"]["name"] for s in sources] == ["operator-kek", "operator-canary"], "backend projection")
+fsources = {v["name"]: v for v in pod("frontend")["spec"]["volumes"]}["installation-secret-sources"]["projected"]["sources"]
+check([s["secret"]["name"] for s in fsources] == ["operator-canary"], "frontend projection")
+PY
+
+  # The Secret names the Helm guide tells operators to create are accepted for the release name the
+  # guide installs, where a name ending like a generated one would be refused as reserved.
+  local -a documented=(
+    --set accounting.tokenEncryption.existingSecret=noves-canton-data-app-operator-accounting-key
+    --set installation.kek.existingSecret=noves-canton-data-app-operator-kek
+    --set installation.canary.existingSecret=noves-canton-data-app-operator-canary
+  )
+  for needle in "${documented[@]}"; do
+    [[ "$needle" == --set ]] || grep -Fq "existingSecret: ${needle#*=}" "$root/docs/helm.md" ||
+      fail "[offline-documented] docs/helm.md does not show ${needle#*=}"
+  done
+  helm template noves-canton-data-app "$chart" --namespace validator --values "$values" "${documented[@]}" >"$scratch/documented.yaml"
+  if helm template noves-canton-data-app "$chart" --namespace validator --values "$values" "${documented[@]}" \
+    --set installation.kek.existingSecret=noves-canton-data-app-installation-kek >"$stdout" 2>"$output"; then
+    fail "[offline-documented] the generated KEK name was accepted as an operator Secret"
+  fi
+  grep -Fq 'own generated Secret' "$output" || { cat "$output" >&2; fail "[offline-documented] reserved-name failure"; }
+  ! grep -Eq 'noves-canton-data-app-(installation-(kek|canary)|accounting-token-encryption)\b' "$root/docs/helm.md" ||
+    fail "[offline-documented] docs/helm.md still shows a generated Secret name as an operator Secret"
+
+  # The shipped example values render offline once the three Secrets are named, and only then.
+  for example in enterprise istio; do
+    offline --values "$chart/examples/$example-values.yaml" "${managed[@]}" >"$scratch/example-$example.yaml"
+    EXAMPLE="$example" assert_render "$scratch/example-$example.yaml" "example-$example" <<'PY'
+kinds = {d["kind"] for d in docs}
+check({"Deployment", "StatefulSet", "Service", "ConfigMap"} <= kinds, f"example renders {sorted(kinds)}")
+check(("Ingress" if os.environ["EXAMPLE"] == "enterprise" else "VirtualService") in kinds, "example routing objects")
+check("Secret" not in kinds, "example renders no Secret offline")
+PY
+    if offline --values "$chart/examples/$example-values.yaml" >"$stdout" 2>"$output"; then
+      fail "[example-$example] the example generated secrets offline"
+    fi
+  done
+}
+
 expect_render_failure() {
   local label="$1" expected="$2" chart_dir="$3"
   shift 3
+  local resolved_chart
+  online_chart "$chart_dir"
+  chart_dir="$resolved_chart"
   if helm template cda "$chart_dir" --namespace cda-test --values "$values" "$@" >"$scratch/failure.out" 2>&1; then
     fail "[$label] render succeeded"
   fi
@@ -129,8 +310,12 @@ default_render_contracts() {
   assert_render "$manifest" default <<'PY'
 kek = find("Secret", "cda-installation-kek")
 canary = find("Secret", "cda-installation-canary")
+accounting = find("Secret", "cda-accounting-token-encryption")
 check(kek is not None, "KEK Secret is not rendered")
 check(canary is not None, "canary Secret is not rendered")
+check(accounting is not None, "accounting Secret is not rendered")
+check(accounting.get("immutable") is True, "generated accounting Secret must be immutable")
+secret_value(accounting, "accounting-token-encryption-key")
 check(kek["metadata"].get("annotations", {}).get("helm.sh/resource-policy") == "keep",
       "KEK Secret is not kept across uninstall")
 check("helm.sh/resource-policy" not in (canary["metadata"].get("annotations") or {}),
@@ -348,13 +533,18 @@ YAML
   expect_render_failure schema-unknown 'installation' "$chart" --set installation.kek.extra=1
   expect_render_failure schema-empty-key 'installation' "$chart" --set installation.kek.key=
   expect_render_failure schema-empty-canary-key 'installation' "$chart" --set installation.canary.key=
-  helm lint "$chart" --values "$values" >"$scratch/lint.out" 2>&1 || { cat "$scratch/lint.out" >&2; fail "helm lint"; }
+  local resolved_chart
+  online_chart "$chart"
+  helm lint "$resolved_chart" --values "$values" >"$scratch/lint.out" 2>&1 || { cat "$scratch/lint.out" >&2; fail "helm lint"; }
 }
 
 # Generated installation Secret names are single DNS labels: at most 63 characters for every release
 # name Helm accepts and every fullname the 4.1.3 objects fit, stable across renders, distinct per role,
 # and used identically by the Secrets, the projections, the marker and the reserved-name validation.
 long_name_contracts() {
+  local resolved_chart online_chart
+  online_chart "$chart"
+  online_chart="$resolved_chart"
   local release44 fullname54 fullname63 manifest="$scratch/long.yaml" names
   release44="$(printf 'r%.0s' $(seq 1 44))"
   fullname54="$(printf 'f%.0s' $(seq 1 54))"
@@ -390,21 +580,21 @@ check([s["secret"]["name"] for s in fsources] == [canary], "frontend projection 
 print(kek, canary)
 PY
   }
-  helm template "$release44" "$chart" --namespace cda-test --values "$values" \
+  helm template "$release44" "$online_chart" --namespace cda-test --values "$values" \
     --set accounting.tokenEncryption.existingSecret=operator-accounting >"$manifest"
   names="$(check_long_render release-44 "$release44")"
-  helm template "$release44" "$chart" --namespace cda-test --values "$values" \
+  helm template "$release44" "$online_chart" --namespace cda-test --values "$values" \
     --set accounting.tokenEncryption.existingSecret=operator-accounting >"$manifest"
   [[ "$(check_long_render release-44-again "$release44")" == "$names" ]] || fail "[long-names] generated names are not stable"
   # The reserved-name rules see the same shortened names.
-  if helm template "$release44" "$chart" --namespace cda-test --values "$values" \
+  if helm template "$release44" "$online_chart" --namespace cda-test --values "$values" \
     --set accounting.tokenEncryption.existingSecret=operator-accounting \
     --set installation.kek.existingSecret=operator-kek \
     --set "installation.canary.existingSecret=${names%% *}" >"$scratch/long-reserved.out" 2>&1; then
     fail "[long-names] the canary could name the shortened generated KEK Secret"
   fi
   grep -Fq 'reserves that Secret for the installation KEK' "$scratch/long-reserved.out" || { cat "$scratch/long-reserved.out" >&2; fail "[long-names] reserved-name message"; }
-  if helm template "$release44" "$chart" --namespace cda-test --values "$values" \
+  if helm template "$release44" "$online_chart" --namespace cda-test --values "$values" \
     --set accounting.tokenEncryption.existingSecret=operator-accounting \
     --set "installation.kek.existingSecret=${names%% *}" >"$scratch/long-own.out" 2>&1; then
     fail "[long-names] the KEK could name its own shortened generated Secret"
@@ -415,16 +605,16 @@ PY
   local hyphen_at_cut
   hyphen_at_cut="$(printf 'a%.0s' $(seq 1 33))-$(printf 'b%.0s' $(seq 1 29))"
   for fullname in "$fullname54" "$fullname63" "$hyphen_at_cut"; do
-    helm template cda "$chart" --namespace cda-test --values "$values" \
+    helm template cda "$online_chart" --namespace cda-test --values "$values" \
       --set accounting.tokenEncryption.existingSecret=operator-accounting \
       --set "fullnameOverride=$fullname" >"$manifest"
     check_long_render "fullname-${#fullname}" "$fullname" >/dev/null
   done
   # Two fullnames sharing a long prefix still get different shortened names.
-  helm template cda "$chart" --namespace cda-test --values "$values" \
+  helm template cda "$online_chart" --namespace cda-test --values "$values" \
     --set accounting.tokenEncryption.existingSecret=operator-accounting --set "fullnameOverride=${fullname63%?}x" >"$manifest"
   [[ "$(check_long_render fullname-63-other "${fullname63%?}x")" != "$(
-    helm template cda "$chart" --namespace cda-test --values "$values" \
+    helm template cda "$online_chart" --namespace cda-test --values "$values" \
       --set accounting.tokenEncryption.existingSecret=operator-accounting --set "fullnameOverride=$fullname63" >"$manifest"
     check_long_render fullname-63-again "$fullname63")" ]] || fail "[long-names] shortened names collide"
 }
@@ -509,13 +699,13 @@ PY
 }
 
 # Builds a chart copy whose lookups read the fake cluster state in lookup-state.yaml (keyed
-# "<Kind>/<name>") instead of a live API server. Each substitution is counted, so a template change
-# that renames the lookup makes the harness fail instead of silently testing nothing.
+# "<Kind>/<name>") instead of a live API server. Each substitution is counted, and no other lookup may
+# remain anywhere in the templates, so a template change that renames or adds a lookup makes the harness
+# fail instead of silently testing nothing.
 lookup_harness() {
-  local harness="$scratch/harness/noves-canton-data-app"
-  rm -rf "$scratch/harness"
-  mkdir -p "$scratch/harness"
-  cp -R "$chart" "$harness"
+  local source="${1:-$chart}" harness
+  harness="$(mktemp -d "$scratch/harness.XXXXXX")/noves-canton-data-app"
+  cp -R "$source" "$harness"
   # helm template never renders NOTES.txt, so the KEK notice it includes is rendered through this file.
   cat >"$harness/templates/notice-under-test.yaml" <<'YAML'
 apiVersion: v1
@@ -526,13 +716,20 @@ data:
   notice: {{ include "cda.installationKekNotice" . | quote }}
 YAML
   python3 - "$harness" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 harness = pathlib.Path(sys.argv[1])
 replacements = {
     'lookup "v1" "Secret" .Release.Namespace $kekName':
         '(index (.Files.Get "lookup-state.yaml" | fromYaml) (printf "Secret/%s" $kekName) | default dict)',
     'lookup "v1" "Secret" .Release.Namespace $canaryName':
         '(index (.Files.Get "lookup-state.yaml" | fromYaml) (printf "Secret/%s" $canaryName) | default dict)',
+    'lookup "v1" "Secret" .Release.Namespace $accountingName':
+        '(index (.Files.Get "lookup-state.yaml" | fromYaml) (printf "Secret/%s" $accountingName) | default dict)',
+    # The probe: a namespaced list of Secrets. The state holds the whole response object under
+    # "SecretList", so a test decides what the API answered, and an absent entry is the empty map an
+    # offline lookup returns.
+    'lookup "v1" "Secret" .Release.Namespace ""':
+        '(index (.Files.Get "lookup-state.yaml" | fromYaml) "SecretList" | default dict)',
     'lookup "apps/v1" "Deployment" .Release.Namespace $backendName':
         '(index (.Files.Get "lookup-state.yaml" | fromYaml) (printf "Deployment/%s" $backendName) | default dict)',
 }
@@ -544,26 +741,282 @@ for old, new in replacements.items():
     text = text.replace(old, new)
 path.write_text(text)
 expected = {key: 1 for key in replacements}
-if counts != expected or 'lookup "' in text:
+if counts != expected:
     raise SystemExit(f"FAIL [lookup-harness]: substitutions {counts}, expected {expected}")
+# A lookup call is the function followed by its quoted apiVersion; comments only mention the word.
+remaining = [str(file.relative_to(harness)) for file in sorted((harness / "templates").rglob("*"))
+             if file.is_file() and re.search(r'\blookup\s+"', file.read_text())]
+if remaining:
+    raise SystemExit(f"FAIL [lookup-harness]: lookups the harness does not substitute remain in {remaining}")
 PY
   [[ $? -eq 0 ]] || exit 1
   printf '%s\n' "$harness"
 }
 
+# What the API server answers a namespaced Secret list with when the namespace holds no Secret, or does
+# not exist yet: a valid response object whose items are empty. The probe must call this readable.
+empty_secret_list='SecretList: {apiVersion: v1, kind: SecretList, metadata: {resourceVersion: "1"}, items: []}'
+# What a lookup without cluster access answers the same list with: an empty map.
+offline_secret_list='SecretList: {}'
+
+# Arguments: harness directory, cluster state, and "unreadable" when the Secret list probe gets the
+# empty map of an offline lookup (the default is the valid, empty SecretList of a readable cluster).
 write_lookup_state() {
-  printf '%s\n' "$2" >"$1/lookup-state.yaml"
+  if [[ "${3:-readable}" == readable ]]; then
+    printf '%s\n' "$empty_secret_list" >"$1/lookup-state.yaml"
+  else
+    printf '%s\n' "$offline_secret_list" >"$1/lookup-state.yaml"
+  fi
+  [[ "$2" == '{}' ]] || printf '%s\n' "$2" >>"$1/lookup-state.yaml"
+}
+
+# Writes the live state the next upgrade finds once a render has been applied: every Secret exactly as
+# rendered (data and the immutable field included) and the backend pod template annotations.
+# Arguments: rendered manifest, state file.
+state_from_render() {
+  STATE_OUT="$2" assert_render "$1" state-from-render <<'PY'
+import json
+lines = [f"Secret/{d['metadata']['name']}: {json.dumps(d)}" for d in docs if d.get("kind") == "Secret"]
+annotations = pod("backend")["metadata"]["annotations"]
+lines.append("Deployment/cda-backend: " + json.dumps({"spec": {"template": {"metadata": {"annotations": annotations}}}}))
+with open(os.environ["STATE_OUT"], "w") as handle:
+    handle.write("\n".join(lines) + "\n")
+PY
+}
+
+readable_harness() {
+  local harness
+  harness="$(lookup_harness "$1")" || return 1
+  write_lookup_state "$harness" '{}'
+  printf '%s\n' "$harness"
+}
+
+# Ties the lost-KEK render contract above to the operator procedure: the Helm guide must delete the
+# failed backend Deployment and recreate it through Helm or Argo CD, and neither it nor the release
+# notes may show a scale command, which would leave the stale KEK checksum in place.
+lost_kek_doc_contract() {
+  python3 - "$root/docs/helm.md" "$root/docs/release-notes-helm-secret-safety.md" <<'PY'
+import pathlib, re, sys
+
+guide, notes = (pathlib.Path(path).read_text() for path in sys.argv[1:3])
+match = re.search(r"^### Recover when the original KEK is lost\n(.*?)^### ", guide, flags=re.S | re.M)
+if not match:
+    raise SystemExit("FAIL [lost-kek-doc]: the Helm guide has no lost-KEK section")
+section = match.group(1)
+commands = "\n".join(re.findall(r"^[ \t]*```bash\n(.*?)^[ \t]*```", section, flags=re.S | re.M))
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(f"FAIL [lost-kek-doc]: {message}")
+
+delete = commands.find('delete deployment "$FULLNAME-backend"')
+row = commands.find("DELETE FROM installation_credentials")
+check(delete != -1, "the procedure must delete the failed backend Deployment")
+check(row != -1, "the procedure must remove the credential row")
+check(delete < row, "the Deployment is deleted before the credential row is removed")
+check("--replicas" not in section and not re.search(r"\bscale\s+\S*deployment", section),
+      "the procedure must not scale the backend: scaling keeps the stale KEK checksum")
+check("--replicas" not in notes and not re.search(r"\bscale\s+\S*deployment", notes),
+      "the release notes must not show a scale-based recovery")
+check(re.search(r"helm upgrade.{0,80}Argo CD|Argo CD.{0,80}helm upgrade", section[section.find("DELETE FROM"):], flags=re.S),
+      "the backend must be recreated through helm upgrade or an Argo CD sync")
+PY
 }
 
 lookup_contracts() {
   local harness manifest="$scratch/lookup.yaml"
-  local kek_b64 canary_b64
+  local kek_b64 canary_b64 accounting_b64 field
+  local -a settings=(installation.kek.existingSecret installation.canary.existingSecret accounting.tokenEncryption.existingSecret)
   harness="$(lookup_harness)" || fail "lookup harness could not be built"
   # Base64 of the 44-byte text values the Secret data would hold.
   kek_b64="$(printf '%s' 'S0VLS0VLS0VLS0VLS0VLS0VLS0VLS0VLS0VLS0VLS0U=' | base64 | tr -d '\n')"
   canary_b64="$(printf '%s' 'Q0FOQVJZQ0FOQVJZQ0FOQVJZQ0FOQVJZQ0FOQVJZQ0E=' | base64 | tr -d '\n')"
+  accounting_b64="$(printf '%s' 'QUNDT1VOVElOR0FDQ09VTlRJTkdBQ0NPVU5USU5HQUM=' | base64 | tr -d '\n')"
+  local kek_state="Secret/cda-installation-kek: {data: {installation-kek: $kek_b64}}"
+  local canary_state="Secret/cda-installation-canary: {data: {installation-canary-capability: $canary_b64}}"
+  local accounting_state="Secret/cda-accounting-token-encryption: {data: {accounting-token-encryption-key: $accounting_b64}}"
+  local marked_backend="Deployment/cda-backend: {spec: {template: {metadata: {annotations: {noves.fi/installation-kek-secret: cda-installation-kek}}}}}"
 
-  write_lookup_state "$harness" '{}'
+  # A Secret that lookup found is reused even when the probe is unreadable: the probe only decides
+  # whether a missing Secret may be generated, never whether a found one is kept.
+  write_lookup_state "$harness" "$kek_state
+$canary_state
+$accounting_state" unreadable
+  grep -Fxq "$offline_secret_list" "$harness/lookup-state.yaml" || fail "[lookup-without-probe] the state does not model an offline list"
+  render "$manifest" "$harness"
+  KEK_B64="$kek_b64" CANARY_B64="$canary_b64" ACCOUNTING_B64="$accounting_b64" assert_render "$manifest" lookup-without-probe <<'PY'
+check(find('Secret', 'cda-installation-kek')['data'] == {'installation-kek': os.environ['KEK_B64']}, 'KEK changed without probe')
+check(find('Secret', 'cda-installation-canary')['data'] == {'installation-canary-capability': os.environ['CANARY_B64']},
+      'canary changed without probe')
+accounting = find('Secret', 'cda-accounting-token-encryption')
+check(accounting['data'] == {'accounting-token-encryption-key': os.environ['ACCOUNTING_B64']},
+      'accounting key changed without probe')
+check('immutable' not in accounting, 'a mutable live accounting Secret must stay mutable without the probe too')
+check(find("ConfigMap", "notice-under-test")["data"]["notice"] == "", "a reused KEK must not be announced")
+PY
+
+  # The empty map of an offline list with no Secret found: one aggregate failure naming all three
+  # settings, and no manifest.
+  write_lookup_state "$harness" '{}' unreadable
+  expect_render_failure lookup-offline-missing-all 'Refusing to generate secrets' "$harness"
+  [[ "$(grep -o 'Refusing to generate secrets' "$scratch/failure.out" | wc -l | tr -d ' ')" == 1 ]] ||
+    fail "[lookup-offline-missing-all] expected exactly one aggregate failure"
+  for field in "${settings[@]}"; do
+    grep -Fq "$field" "$scratch/failure.out" || fail "[lookup-offline-missing-all] $field is not listed"
+  done
+  ! grep -Eq '^(apiVersion|kind):' "$scratch/failure.out" || fail "[lookup-offline-missing-all] a failed render still emitted manifests"
+
+  # Probe unreadable and exactly one Secret missing: the failure names that role's setting and no
+  # other, and setting it is enough to render.
+  local missing_role expected state
+  for missing_role in kek canary accounting; do
+    case "$missing_role" in
+      kek) expected=installation.kek.existingSecret; state="$canary_state
+$accounting_state" ;;
+      canary) expected=installation.canary.existingSecret; state="$kek_state
+$accounting_state" ;;
+      accounting) expected=accounting.tokenEncryption.existingSecret; state="$kek_state
+$canary_state" ;;
+    esac
+    write_lookup_state "$harness" "$state" unreadable
+    expect_render_failure "lookup-offline-missing-$missing_role" 'Refusing to generate secrets' "$harness"
+    for field in "${settings[@]}"; do
+      if [[ "$field" == "$expected" ]]; then
+        grep -Fq "$field" "$scratch/failure.out" || fail "[lookup-offline-missing-$missing_role] $field is not listed"
+      else
+        ! grep -Fq "$field" "$scratch/failure.out" || fail "[lookup-offline-missing-$missing_role] $field is listed but its Secret was found"
+      fi
+    done
+    render "$manifest" "$harness" --set "$expected=operator-$missing_role"
+    MISSING_ROLE="$missing_role" assert_render "$manifest" "lookup-offline-managed-$missing_role" <<'PY'
+generated = {"kek": "cda-installation-kek", "canary": "cda-installation-canary", "accounting": "cda-accounting-token-encryption"}
+rendered = sorted(d["metadata"]["name"] for d in docs if d.get("kind") == "Secret")
+check(rendered == sorted(name for role, name in generated.items() if role != os.environ["MISSING_ROLE"]),
+      f"only the Secrets found by lookup are rendered, got {rendered}")
+PY
+  done
+
+  # The lost-KEK rule still wins over the aggregate failure: no existingSecret setting repairs it.
+  write_lookup_state "$harness" "$canary_state
+$accounting_state
+$marked_backend" unreadable
+  expect_render_failure lookup-lost-kek-without-probe 'already uses an installation KEK' "$harness"
+  ! grep -Fq 'Refusing to generate secrets' "$scratch/failure.out" || fail "[lookup-lost-kek-without-probe] reported as a missing setting"
+
+  # An accounting Secret without its configured key is never completed with a generated key, whether
+  # the chart generated the Secret or the operator manages it, with or without the probe.
+  local readable
+  for readable in readable unreadable; do
+    write_lookup_state "$harness" "$kek_state
+$canary_state
+Secret/cda-accounting-token-encryption: {data: {other-key: $accounting_b64}}" "$readable"
+    expect_render_failure "lookup-accounting-missing-key-$readable" \
+      'Secret cda-accounting-token-encryption exists without key accounting-token-encryption-key' "$harness"
+    grep -Fq 'never regenerated' "$scratch/failure.out" || fail "[lookup-accounting-missing-key-$readable] the failure does not explain the rule"
+  done
+  render "$manifest" "$harness" --set accounting.tokenEncryption.key=other-key
+  ACCOUNTING_B64="$accounting_b64" assert_render "$manifest" lookup-accounting-configured-key <<'PY'
+check(find('Secret', 'cda-accounting-token-encryption')['data'] == {'other-key': os.environ['ACCOUNTING_B64']},
+      'the configured accounting key is reused under its own name')
+PY
+  write_lookup_state "$harness" "$kek_state
+$canary_state
+Secret/cda-accounting-token-encryption: {data: {accounting-token-encryption-key: ''}}"
+  expect_render_failure lookup-accounting-empty-key 'exists without key accounting-token-encryption-key' "$harness"
+  write_lookup_state "$harness" "Secret/operator-accounting: {data: {wrong: $accounting_b64}}"
+  expect_render_failure lookup-operator-accounting-missing-key 'Secret operator-accounting exists without key accounting-token-encryption-key' "$harness" \
+    --set accounting.tokenEncryption.existingSecret=operator-accounting
+  # An operator-managed accounting Secret is referenced, never rendered. Its own generated name stays
+  # an accepted reference, unlike the installation Secrets' names.
+  write_lookup_state "$harness" "Secret/operator-accounting: {data: {accounting-token-encryption-key: $accounting_b64}}"
+  render "$manifest" "$harness" --set accounting.tokenEncryption.existingSecret=operator-accounting
+  assert_render "$manifest" lookup-operator-accounting <<'PY'
+check(not [d for d in docs if d.get("kind") == "Secret" and "accounting" in d["metadata"]["name"]],
+      "an operator-managed accounting Secret is never rendered")
+PY
+  write_lookup_state "$harness" "$kek_state
+$canary_state
+$accounting_state" unreadable
+  render "$manifest" "$harness" --set accounting.tokenEncryption.existingSecret=cda-accounting-token-encryption
+  assert_render "$manifest" accounting-own-reference <<'PY'
+check(find('Secret', 'cda-accounting-token-encryption') is None, 'operator-managed accounting Secret must not be rendered')
+main = [c for c in pod("backend")["spec"]["containers"] if c["name"] == "backend"][0]
+refs = [e["valueFrom"]["secretKeyRef"]["name"] for e in main["env"] if e["name"] == "ACCOUNTING_TOKEN_ENCRYPTION_KEY"]
+check(refs == ["cda-accounting-token-encryption"], f"backend reads {refs}")
+PY
+
+  # Upgrade of a live generated accounting Secret. The data is carried over byte for byte in every
+  # case, and the Secret keeps the mutability it has. Up to 4.2.7 the chart created it mutable (no
+  # immutable field); an explicit false is the same state. Neither may gain the flag, or a rollback to
+  # such a chart would have to unset it, which Kubernetes refuses. A Secret that is immutable stays
+  # immutable, and the field is never rendered as false. Nothing in the render is random, so repeated
+  # renders are identical, and so is the next upgrade against the state this render leaves behind.
+  local live_immutable live_flag
+  for live_immutable in absent false true; do
+    live_flag=""
+    [[ "$live_immutable" == absent ]] || live_flag="immutable: $live_immutable, "
+    write_lookup_state "$harness" "$kek_state
+$canary_state
+Secret/cda-accounting-token-encryption: {metadata: {annotations: {helm.sh/resource-policy: keep}}, type: Opaque, ${live_flag}data: {accounting-token-encryption-key: $accounting_b64}}
+$marked_backend"
+    render "$manifest" "$harness"
+    render "$scratch/lookup-again.yaml" "$harness"
+    cmp "$manifest" "$scratch/lookup-again.yaml" || fail "[lookup-upgrade-accounting-$live_immutable] an upgrade render is not stable"
+    ACCOUNTING_B64="$accounting_b64" LIVE_IMMUTABLE="$live_immutable" \
+      assert_render "$manifest" "lookup-upgrade-accounting-$live_immutable" <<'PY'
+accounting = find('Secret', 'cda-accounting-token-encryption')
+check(accounting['data'] == {'accounting-token-encryption-key': os.environ['ACCOUNTING_B64']}, 'accounting data changed on upgrade')
+if os.environ['LIVE_IMMUTABLE'] == 'true':
+    check(accounting.get('immutable') is True, 'an immutable accounting Secret must stay immutable')
+else:
+    check('immutable' not in accounting,
+          f"a mutable accounting Secret must be rendered without the immutable field, got {accounting.get('immutable')!r}")
+check(accounting['type'] == 'Opaque', 'accounting Secret type')
+check(accounting['metadata']['annotations'] == {'helm.sh/resource-policy': 'keep'}, 'accounting Secret must stay kept on uninstall')
+check(find('Secret', 'cda-installation-kek').get('immutable') is True, 'the KEK Secret stays immutable')
+PY
+    state_from_render "$manifest" "$scratch/accounting-next-state.yaml"
+    write_lookup_state "$harness" "$(cat "$scratch/accounting-next-state.yaml")"
+    render "$scratch/lookup-again.yaml" "$harness"
+    cmp "$manifest" "$scratch/lookup-again.yaml" ||
+      fail "[lookup-upgrade-accounting-$live_immutable] the next upgrade changes the accounting Secret or the rest of the render"
+  done
+
+  # The accounting key has no lost-Secret detection: on a readable namespace a missing generated
+  # Secret gets a new key even next to a live backend. Integrations then need reconnecting. A new
+  # generation is immutable.
+  write_lookup_state "$harness" "$kek_state
+$canary_state
+$marked_backend"
+  render "$manifest" "$harness"
+  ACCOUNTING_B64="$accounting_b64" assert_render "$manifest" lookup-accounting-regenerated <<'PY'
+accounting = find('Secret', 'cda-accounting-token-encryption')
+check(secret_value(accounting, 'accounting-token-encryption-key') != base64.b64decode(os.environ['ACCOUNTING_B64']), 'expected a new key')
+check(accounting.get('immutable') is True, 'a newly generated accounting Secret must be immutable')
+check(find("ConfigMap", "notice-under-test")["data"]["notice"] == "", "a new accounting key is not a KEK notice")
+PY
+
+  # Readability is the truthiness of the list response object, not of its items. A Secret list that
+  # holds other Secrets, but none of the chart's, is a readable cluster as well.
+  printf '%s\n' 'SecretList: {apiVersion: v1, kind: SecretList, metadata: {resourceVersion: "7"}, items: [{metadata: {name: unrelated}}]}' \
+    >"$harness/lookup-state.yaml"
+  render "$manifest" "$harness"
+  assert_render "$manifest" lookup-nonempty-secret-list <<'PY'
+for name in ("installation-kek", "installation-canary", "accounting-token-encryption"):
+    check(find("Secret", f"cda-{name}") is not None, f"{name} is not generated next to unrelated Secrets")
+PY
+
+  # First install. The state is exactly the valid, empty SecretList the API server answers with for a
+  # namespace without Secrets and for one that helm install --create-namespace has yet to create: all
+  # three values are generated, independent of each other, and the new KEK is announced.
+  printf '%s\n' "$empty_secret_list" >"$harness/lookup-state.yaml"
+  python3 - "$harness/lookup-state.yaml" <<'PY' || fail "[lookup-first-install] the state is not a valid empty SecretList alone"
+import sys, yaml
+state = yaml.safe_load(open(sys.argv[1]))
+response = state.pop("SecretList")
+sys.exit(0 if not state and response["kind"] == "SecretList" and response["apiVersion"] == "v1"
+         and "metadata" in response and response["items"] == [] else 1)
+PY
   render "$manifest" "$harness"
   assert_render "$manifest" lookup-first-install <<'PY'
 notice = find("ConfigMap", "notice-under-test")["data"]["notice"]
@@ -574,9 +1027,60 @@ for step in ("installation.kek.existingSecret",
              'delete deployment cda-backend',
              "same kubectl context and namespace as the helm command", "Recover from a KEK generated by mistake"):
     check(step in notice, f"the notice must give the complete recovery: {step}")
-check(find("Secret", "cda-installation-kek") is not None, "first install generates the KEK")
-check(find("Secret", "cda-installation-canary") is not None, "first install generates the canary")
+kek, canary, accounting = (find("Secret", f"cda-{name}") for name in
+                           ("installation-kek", "installation-canary", "accounting-token-encryption"))
+check(kek is not None, "first install generates the KEK")
+check(canary is not None, "first install generates the canary")
+check(accounting is not None, "first install generates the accounting key")
+values = {secret_value(kek, "installation-kek"), secret_value(canary, "installation-canary-capability"),
+          secret_value(accounting, "accounting-token-encryption-key")}
+check(len(values) == 3, "the three generated values must be independent")
+check(kek.get("immutable") is True and accounting.get("immutable") is True and "immutable" not in canary,
+      "the KEK and the accounting key are immutable, the canary is replaceable")
 PY
+
+  # Two upgrades after that first install, each against the state the previous render left behind. The
+  # accounting Secret generated immutable stays immutable with the same value, and so do the KEK and
+  # the canary values; the second upgrade is byte for byte the first.
+  cp "$manifest" "$scratch/fresh-install.yaml"
+  state_from_render "$scratch/fresh-install.yaml" "$scratch/fresh-state.yaml"
+  write_lookup_state "$harness" "$(cat "$scratch/fresh-state.yaml")"
+  render "$scratch/fresh-upgrade-1.yaml" "$harness"
+  state_from_render "$scratch/fresh-upgrade-1.yaml" "$scratch/fresh-state.yaml"
+  write_lookup_state "$harness" "$(cat "$scratch/fresh-state.yaml")"
+  render "$scratch/fresh-upgrade-2.yaml" "$harness"
+  cmp "$scratch/fresh-upgrade-1.yaml" "$scratch/fresh-upgrade-2.yaml" || fail "[lookup-fresh-upgrades] the second upgrade differs from the first"
+  python3 - "$scratch/fresh-install.yaml" "$scratch/fresh-upgrade-1.yaml" "$scratch/fresh-upgrade-2.yaml" <<'PY'
+import sys, yaml
+
+def secrets(path):
+    docs = [d for d in yaml.safe_load_all(open(path)) if d]
+    found = {d["metadata"]["name"]: d for d in docs if d.get("kind") == "Secret"}
+    notice = [d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "notice-under-test"][0]
+    return found, notice["data"]["notice"]
+
+names = ["cda-accounting-token-encryption", "cda-installation-canary", "cda-installation-kek"]
+installed, _ = secrets(sys.argv[1])
+if sorted(installed) != names:
+    raise SystemExit(f"FAIL [lookup-fresh-upgrades]: the install rendered {sorted(installed)}")
+for step, path in enumerate(sys.argv[2:], start=1):
+    upgraded, notice = secrets(path)
+    label = f"FAIL [lookup-fresh-upgrades]: upgrade {step}"
+    if sorted(upgraded) != names:
+        raise SystemExit(f"{label} rendered {sorted(upgraded)}")
+    for name in names:
+        if upgraded[name]["data"] != installed[name]["data"] or not upgraded[name]["data"]:
+            raise SystemExit(f"{label} changed the value of {name}")
+    if upgraded["cda-accounting-token-encryption"].get("immutable") is not True:
+        raise SystemExit(f"{label} did not keep the generated accounting Secret immutable")
+    if upgraded["cda-installation-kek"].get("immutable") is not True:
+        raise SystemExit(f"{label} did not keep the KEK Secret immutable")
+    if "immutable" in upgraded["cda-installation-canary"]:
+        raise SystemExit(f"{label} made the canary Secret immutable")
+    if notice != "":
+        raise SystemExit(f"{label} announced a new KEK")
+PY
+
 
   # Upgrade (or reinstall after uninstall, where the kept KEK Secret is adopted): both values reused.
   write_lookup_state "$harness" "
@@ -726,6 +1230,51 @@ sources = {v["name"]: v for v in pod("backend")["spec"]["volumes"]}["installatio
 check(sources[0]["secret"]["name"] == "old-release-installation-kek", "recovered backend copies the retained KEK")
 PY
 
+  # Replacement after the original KEK is lost for good. The operator recreated the immutable KEK Secret
+  # under the same name with a new value B, while the failed backend Deployment still records A. This
+  # pins the render side only: a template fixture has no backend, database or enrollment, so it does not
+  # prove that the node receives a working new installation identity.
+  # The canary and accounting Secrets are present throughout, so that only the KEK state varies.
+  local kek_b_state="Secret/cda-installation-kek: {data: {installation-kek: $b_b64}}
+$canary_state
+$accounting_state"
+  local stale_backend="Deployment/cda-backend: {spec: {template: {metadata: {annotations: {noves.fi/installation-kek-secret: cda-installation-kek, checksum/installation-kek: $a_digest}}}}}"
+  # Scaling the failed Deployment to zero and back leaves this state, whatever the database holds: every
+  # later upgrade is refused. The guard is not loosened for it.
+  write_lookup_state "$harness" "$kek_b_state
+$stale_backend"
+  expect_render_failure lost-kek-replacement-stale-deployment 'does not match' "$harness"
+  # The documented reset deletes the failed Deployment: the chart keeps the selected KEK B untouched and
+  # the Deployment it renders records B.
+  write_lookup_state "$harness" "$kek_b_state"
+  render "$manifest" "$harness"
+  B_B64="$b_b64" B_DIGEST="$b_digest" STATE_OUT="$scratch/recreated-backend-state.yaml" \
+    assert_render "$manifest" lost-kek-replacement-after-deleting-backend <<'PY'
+import json
+annotations = pod("backend")["metadata"]["annotations"]
+check(find("Secret", "cda-installation-kek")["data"]["installation-kek"] == os.environ["B_B64"],
+      "the selected current KEK must be kept, not regenerated")
+check(annotations["noves.fi/installation-kek-secret"] == "cda-installation-kek", "recreated backend names the current KEK Secret")
+check(annotations["checksum/installation-kek"] == os.environ["B_DIGEST"], "recreated backend records the current KEK checksum")
+check(find("ConfigMap", "notice-under-test")["data"]["notice"] == "", "a kept KEK must not be announced as new")
+# The live state the next upgrade finds: the pod template annotations exactly as this render wrote them.
+with open(os.environ["STATE_OUT"], "w") as handle:
+    handle.write("Deployment/cda-backend: " + json.dumps({"spec": {"template": {"metadata": {"annotations": annotations}}}}) + "\n")
+PY
+  # The next upgrade, against the Deployment that render created, accepts the same KEK B and is stable.
+  write_lookup_state "$harness" "$kek_b_state
+$(cat "$scratch/recreated-backend-state.yaml")"
+  render "$scratch/lookup-again.yaml" "$harness"
+  cmp "$manifest" "$scratch/lookup-again.yaml" || fail "[lost-kek-replacement-next-upgrade] the upgrade after the reset is not stable"
+  # From then on B is the protected value: a different KEK, the lost one included, is refused, and so is
+  # losing the Secret.
+  write_lookup_state "$harness" "$kek_state
+$(cat "$scratch/recreated-backend-state.yaml")"
+  expect_render_failure lost-kek-replacement-then-other-kek 'does not match' "$harness"
+  write_lookup_state "$harness" "$(cat "$scratch/recreated-backend-state.yaml")"
+  expect_render_failure lost-kek-replacement-then-lost-secret 'cda-installation-kek' "$harness"
+  lost_kek_doc_contract
+
   # No live backend (first install with an operator-managed KEK): kubelet enforces the Secret's presence.
   write_lookup_state "$harness" '{}'
   render "$manifest" "$harness" --set installation.kek.existingSecret=operator-kek
@@ -814,8 +1363,8 @@ PY
 }
 
 case "${1:-all}" in
-  all) database_tuning_contracts; default_render_contracts; existing_secret_contracts; replica_and_schema_contracts; long_name_contracts; reuse_values_contracts; future_digest_upgrade_contracts; lookup_contracts; init_permission_contracts ;;
-  render) database_tuning_contracts; default_render_contracts; existing_secret_contracts; replica_and_schema_contracts; long_name_contracts; reuse_values_contracts; future_digest_upgrade_contracts; lookup_contracts ;;
+  all) offline_secret_contracts; database_tuning_contracts; default_render_contracts; existing_secret_contracts; replica_and_schema_contracts; long_name_contracts; reuse_values_contracts; future_digest_upgrade_contracts; lookup_contracts; init_permission_contracts ;;
+  render) offline_secret_contracts; database_tuning_contracts; default_render_contracts; existing_secret_contracts; replica_and_schema_contracts; long_name_contracts; reuse_values_contracts; future_digest_upgrade_contracts; lookup_contracts ;;
   reuse-values) reuse_values_contracts ;;
   long-names) long_name_contracts ;;
   database) database_tuning_contracts ;;
@@ -823,8 +1372,9 @@ case "${1:-all}" in
   existing) existing_secret_contracts ;;
   replicas) replica_and_schema_contracts ;;
   lookup) lookup_contracts ;;
+  offline) offline_secret_contracts ;;
   init-permissions) init_permission_contracts ;;
-  *) fail "Usage: $0 [all|render|database|default|existing|replicas|long-names|reuse-values|lookup|init-permissions]" ;;
+  *) fail "Usage: $0 [all|render|offline|database|default|existing|replicas|long-names|reuse-values|lookup|init-permissions]" ;;
 esac
 
 echo "chart contracts passed"
