@@ -31,6 +31,13 @@ def run():
             file.chmod(0o444)
         values = {'oidc': {'provider': 'auth0', 'appUrl': 'https://image-check.example',
                           'auth0': {'domain': 'image-check.auth0.com', 'clientId': 'image-check', 'audience': 'image-check'}}}
+        # This check renders offline and mounts its own fixture values in Docker.
+        # It must never ask the chart to generate installation or accounting keys.
+        values['installation'] = {
+            'kek': {'existingSecret': 'image-check-operator-kek'},
+            'canary': {'existingSecret': 'image-check-operator-canary'},
+        }
+        values['accounting'] = {'tokenEncryption': {'existingSecret': 'image-check-operator-accounting'}}
         for component in ('backend', 'frontend'):
             candidate(component)
             values[component] = {'image': {'repository': os.environ[component.upper() + '_REPOSITORY'],

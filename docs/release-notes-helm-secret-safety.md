@@ -1,6 +1,8 @@
-# Helm chart: secret safety for Argo CD and helm template (draft)
+# Canton Data App 4.2.12
 
-> Draft for the next chart release. The version number, image pins and release date are decided at release time; nothing here is published yet.
+This release prevents Helm charts rendered by Argo CD or `helm template` from generating replacement keys and documents recovery without deleting the database. The backend recovery message now points to the public recovery guides. The frontend and database have no functional changes.
+
+Use the complete **4.2.12** Compose bundle or Helm chart and its pinned images. Back up the database and its encryption keys before upgrading. Argo CD installations must complete the migration below before syncing the new chart. For Helm, use your values file; do not use `--reuse-values`.
 
 ## What changes
 
