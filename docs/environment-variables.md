@@ -96,6 +96,14 @@ Helm reads S3 settings from `exports.s3` and `backup.s3`. Compose reads them fro
 - `INDEX_DB_HOST` is generated from the database Service in Helm and fixed to `database` in Compose.
 - `INDEX_DB_PORT` defaults to `5432`.
 - `PGDATA` is set by Compose to `/home/postgres/pgdata/data`.
+- PostgreSQL server tuning (Helm `database.postgresql.*` and `database.shmSize`, or Compose `.env`):
+  - `POSTGRES_SHARED_BUFFERS` defaults to `512MB`. Scale to roughly 25% of database memory on larger deployments, and increase `database.shmSize` (default `1Gi`) in Helm accordingly.
+  - `POSTGRES_EFFECTIVE_CACHE_SIZE` defaults to `2GB`. Scale to roughly 50–75% of database memory.
+  - `POSTGRES_WORK_MEM` defaults to `16MB`.
+  - `POSTGRES_MAINTENANCE_WORK_MEM` defaults to `256MB`.
+  - `POSTGRES_MAX_CONNECTIONS` defaults to `200`.
+  - `POSTGRES_MAX_WAL_SIZE` defaults to `8GB` and `POSTGRES_CHECKPOINT_TIMEOUT` defaults to `15min`.
+  - In Helm, `database.postgresql.extraArgs` passes additional PostgreSQL flags (for example `["-c", "random_page_cost=1.1"]`).
 
 For PostgreSQL query identifiers, I/O timing, and externally managed database setup,
 see [Database observability](database-observability.md).

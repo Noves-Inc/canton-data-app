@@ -57,6 +57,27 @@
         "name": { "type": "string" },
         "user": { "type": "string" },
         "persistence": { "$ref": "#/$defs/persistence" },
+        "shmSize": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)$"
+        },
+        "postgresql": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sharedBuffers": { "type": "string", "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$" },
+            "effectiveCacheSize": { "type": "string", "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$" },
+            "workMem": { "type": "string", "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$" },
+            "maintenanceWorkMem": { "type": "string", "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$" },
+            "maxConnections": { "type": "integer", "minimum": 10 },
+            "maxWalSize": { "type": "string", "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$" },
+            "checkpointTimeout": { "type": "string", "pattern": "^[1-9][0-9]*(ms|s|min|h|d)$" },
+            "extraArgs": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
         "resources": { "type": "object" }
       }
     },
