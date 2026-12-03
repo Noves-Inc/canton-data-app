@@ -323,7 +323,21 @@ PYTEST
   for setting in maxPoolSize=0 maxPoolSize=1001 maxPoolSize=bad connectionTimeoutSeconds=0 connectionTimeoutSeconds=301 commandTimeoutSeconds=0 commandTimeoutSeconds=3601 tempFileLimitMb=0 tempFileLimitMb=-1 tempFileLimitMb=2097152 tempFileLimitMb=bad; do
     expect_render_failure database-invalid "${setting%%=*}" "$chart" --set "backend.performance.database.$setting"
   done
-  for setting in sharedBuffers=512M effectiveCacheSize=bad checkpointTimeout=15m maxConnections=5; do
+  for setting in \
+    sharedBuffers=512M \
+    sharedBuffers=64kB \
+    sharedBuffers=9TB \
+    effectiveCacheSize=bad \
+    effectiveCacheSize=4kB \
+    workMem=32kB \
+    workMem=3TB \
+    maintenanceWorkMem=512kB \
+    maxWalSize=16MB \
+    checkpointTimeout=15m \
+    checkpointTimeout=10s \
+    checkpointTimeout=2d \
+    maxConnections=5 \
+    maxConnections=300000; do
     expect_render_failure postgres-invalid "${setting%%=*}" "$chart" --set "database.postgresql.$setting"
   done
   expect_render_failure shm-invalid shmSize "$chart" --set database.shmSize=bad
