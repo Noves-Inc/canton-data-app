@@ -84,8 +84,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- fail "database.postgresql.workMem must be between 64kB and 2147483647kB" -}}
 {{- end -}}
 {{- $pgMaintenanceWorkMem := include "cda.pgSizeBytes" ($pg.maintenanceWorkMem | default "256MB") | int64 -}}
-{{- if or (lt $pgMaintenanceWorkMem 1048576) (gt $pgMaintenanceWorkMem 2199023254528) -}}
-{{- fail "database.postgresql.maintenanceWorkMem must be between 1MB and 2147483647kB" -}}
+{{- if or (lt $pgMaintenanceWorkMem 65536) (gt $pgMaintenanceWorkMem 2199023254528) -}}
+{{- fail "database.postgresql.maintenanceWorkMem must be between 64kB and 2147483647kB" -}}
 {{- end -}}
 {{- $pgMaxWalSize := include "cda.pgSizeBytes" ($pg.maxWalSize | default "8GB") | int64 -}}
 {{- if or (lt $pgMaxWalSize 33554432) (gt $pgMaxWalSize 2251799812636672) -}}

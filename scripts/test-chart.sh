@@ -304,6 +304,7 @@ PYTEST
     --set database.postgresql.sharedBuffers=4GB \
     --set database.postgresql.effectiveCacheSize=12GB \
     --set database.postgresql.workMem=64MB \
+    --set database.postgresql.maintenanceWorkMem=64kB \
     --set database.postgresql.extraArgs[0]=-c \
     --set database.postgresql.extraArgs[1]=random_page_cost=1.1
   assert_render "$manifest" database-overrides <<'PYTEST'
@@ -316,6 +317,7 @@ db_env = {e['name']: e.get('value') for e in db_container['env']}
 check(db_env.get('POSTGRES_SHARED_BUFFERS') == '4GB', 'sharedBuffers override')
 check(db_env.get('POSTGRES_EFFECTIVE_CACHE_SIZE') == '12GB', 'effectiveCacheSize override')
 check(db_env.get('POSTGRES_WORK_MEM') == '64MB', 'workMem override')
+check(db_env.get('POSTGRES_MAINTENANCE_WORK_MEM') == '64kB', 'maintenanceWorkMem 64kB floor override')
 check(db_container.get('args') == ['postgres', '-c', 'random_page_cost=1.1'], 'extraArgs override')
 dshm = [v for v in db['volumes'] if v['name'] == 'dshm'][0]
 check(dshm['emptyDir']['sizeLimit'] == '4Gi', 'dshm sizeLimit override')
@@ -331,7 +333,7 @@ PYTEST
     effectiveCacheSize=4kB \
     workMem=32kB \
     workMem=3TB \
-    maintenanceWorkMem=512kB \
+    maintenanceWorkMem=32kB \
     maxWalSize=16MB \
     checkpointTimeout=15m \
     checkpointTimeout=10s \
