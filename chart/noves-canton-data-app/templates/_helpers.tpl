@@ -31,7 +31,70 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (printf "api.%s" .Values.routing.host) .Values.routing.backend.host -}}
 {{- end -}}
 
+{{- define "cda.pgSizeBytes" -}}
+{{- $raw := . -}}
+{{- if regexMatch "^[1-9][0-9]{0,17}B$" $raw -}}
+{{- trimSuffix "B" $raw | int64 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,14}kB$" $raw -}}
+{{- mul (trimSuffix "kB" $raw | int64) 1024 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,11}MB$" $raw -}}
+{{- mul (trimSuffix "MB" $raw | int64) 1048576 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,8}GB$" $raw -}}
+{{- mul (trimSuffix "GB" $raw | int64) 1073741824 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,5}TB$" $raw -}}
+{{- mul (trimSuffix "TB" $raw | int64) 1099511627776 -}}
+{{- else -}}
+{{- -1 -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cda.pgDurationMs" -}}
+{{- $raw := . -}}
+{{- if regexMatch "^[1-9][0-9]{0,11}ms$" $raw -}}
+{{- trimSuffix "ms" $raw | int64 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,8}s$" $raw -}}
+{{- mul (trimSuffix "s" $raw | int64) 1000 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,6}min$" $raw -}}
+{{- mul (trimSuffix "min" $raw | int64) 60000 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,5}h$" $raw -}}
+{{- mul (trimSuffix "h" $raw | int64) 3600000 -}}
+{{- else if regexMatch "^[1-9][0-9]{0,3}d$" $raw -}}
+{{- mul (trimSuffix "d" $raw | int64) 86400000 -}}
+{{- else -}}
+{{- -1 -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cda.validate" -}}
+{{- $pg := .Values.database.postgresql | default dict -}}
+{{- $pgMaxConnections := int64 ($pg.maxConnections | default 200) -}}
+{{- if or (lt $pgMaxConnections 10) (gt $pgMaxConnections 262143) -}}
+{{- fail "database.postgresql.maxConnections must be between 10 and 262143" -}}
+{{- end -}}
+{{- $pgSharedBuffers := include "cda.pgSizeBytes" ($pg.sharedBuffers | default "512MB") | int64 -}}
+{{- if or (lt $pgSharedBuffers 131072) (gt $pgSharedBuffers 8796093014016) -}}
+{{- fail "database.postgresql.sharedBuffers must be between 128kB and 8TB" -}}
+{{- end -}}
+{{- $pgEffectiveCacheSize := include "cda.pgSizeBytes" ($pg.effectiveCacheSize | default "2GB") | int64 -}}
+{{- if or (lt $pgEffectiveCacheSize 8192) (gt $pgEffectiveCacheSize 17592186036224) -}}
+{{- fail "database.postgresql.effectiveCacheSize must be between 8kB and 16TB" -}}
+{{- end -}}
+{{- $pgWorkMem := include "cda.pgSizeBytes" ($pg.workMem | default "16MB") | int64 -}}
+{{- if or (lt $pgWorkMem 65536) (gt $pgWorkMem 2199023254528) -}}
+{{- fail "database.postgresql.workMem must be between 64kB and 2147483647kB" -}}
+{{- end -}}
+{{- $pgMaintenanceWorkMem := include "cda.pgSizeBytes" ($pg.maintenanceWorkMem | default "256MB") | int64 -}}
+{{- if or (lt $pgMaintenanceWorkMem 65536) (gt $pgMaintenanceWorkMem 2199023254528) -}}
+{{- fail "database.postgresql.maintenanceWorkMem must be between 64kB and 2147483647kB" -}}
+{{- end -}}
+{{- $pgMaxWalSize := include "cda.pgSizeBytes" ($pg.maxWalSize | default "8GB") | int64 -}}
+{{- if or (lt $pgMaxWalSize 33554432) (gt $pgMaxWalSize 2251799812636672) -}}
+{{- fail "database.postgresql.maxWalSize must be between 32MB and 2147483647MB" -}}
+{{- end -}}
+{{- $pgCheckpointTimeout := include "cda.pgDurationMs" ($pg.checkpointTimeout | default "15min") | int64 -}}
+{{- if or (lt $pgCheckpointTimeout 30000) (gt $pgCheckpointTimeout 86400000) -}}
+{{- fail "database.postgresql.checkpointTimeout must be between 30s and 1d" -}}
+{{- end -}}
 {{- if not (or (eq .Values.routing.provider "none") (eq .Values.routing.provider "ingress") (eq .Values.routing.provider "istio")) -}}
 {{- fail "routing.provider must be one of none, ingress, or istio" -}}
 {{- end -}}

@@ -277,16 +277,72 @@ for name, value in [('DATABASE_MAX_POOL_SIZE', '40'), ('DATABASE_CONNECTION_TIME
     check(env.get(name) == value, f"{name} default")
 check('DATABASE_TEMP_FILE_LIMIT_MB' not in env, 'unset temp budget preserves existing defaults')
 check(env.get('DATABASE_VOLUME_USAGE_LIMIT') == '0.85', 'database volume usage default')
+
+db = find('StatefulSet', 'cda-database')['spec']['template']['spec']
+db_container = db['containers'][0]
+db_env = {e['name']: e.get('value') for e in db_container['env']}
+for name, value in [
+    ('POSTGRES_SHARED_BUFFERS', '512MB'),
+    ('POSTGRES_EFFECTIVE_CACHE_SIZE', '2GB'),
+    ('POSTGRES_WORK_MEM', '16MB'),
+    ('POSTGRES_MAINTENANCE_WORK_MEM', '256MB'),
+    ('POSTGRES_MAX_CONNECTIONS', '200'),
+    ('POSTGRES_MAX_WAL_SIZE', '8GB'),
+    ('POSTGRES_CHECKPOINT_TIMEOUT', '15min'),
+]:
+    check(db_env.get(name) == value, f"{name} default")
+check('args' not in db_container, 'database container should omit args when extraArgs is empty')
+dshm = [v for v in db['volumes'] if v['name'] == 'dshm'][0]
+check(dshm['emptyDir']['sizeLimit'] == '1Gi', 'dshm default sizeLimit')
 PYTEST
-  render "$manifest" "$chart" --set backend.performance.database.maxPoolSize=20 --set backend.performance.database.connectionTimeoutSeconds=45 --set backend.performance.database.commandTimeoutSeconds=30 --set backend.performance.database.tempFileLimitMb=8192
+  render "$manifest" "$chart" \
+    --set backend.performance.database.maxPoolSize=20 \
+    --set backend.performance.database.connectionTimeoutSeconds=45 \
+    --set backend.performance.database.commandTimeoutSeconds=30 \
+    --set backend.performance.database.tempFileLimitMb=8192 \
+    --set database.shmSize=4Gi \
+    --set database.postgresql.sharedBuffers=4GB \
+    --set database.postgresql.effectiveCacheSize=12GB \
+    --set database.postgresql.workMem=64MB \
+    --set database.postgresql.maintenanceWorkMem=64kB \
+    --set database.postgresql.extraArgs[0]=-c \
+    --set database.postgresql.extraArgs[1]=random_page_cost=1.1
   assert_render "$manifest" database-overrides <<'PYTEST'
 env = {e['name']: e.get('value') for e in pod('backend')['spec']['containers'][0]['env']}
 for name, value in [('DATABASE_MAX_POOL_SIZE', '20'), ('DATABASE_CONNECTION_TIMEOUT_SECONDS', '45'), ('DATABASE_COMMAND_TIMEOUT_SECONDS', '30'), ('DATABASE_TEMP_FILE_LIMIT_MB', '8192')]:
     check(env.get(name) == value, f"{name} override")
+db = find('StatefulSet', 'cda-database')['spec']['template']['spec']
+db_container = db['containers'][0]
+db_env = {e['name']: e.get('value') for e in db_container['env']}
+check(db_env.get('POSTGRES_SHARED_BUFFERS') == '4GB', 'sharedBuffers override')
+check(db_env.get('POSTGRES_EFFECTIVE_CACHE_SIZE') == '12GB', 'effectiveCacheSize override')
+check(db_env.get('POSTGRES_WORK_MEM') == '64MB', 'workMem override')
+check(db_env.get('POSTGRES_MAINTENANCE_WORK_MEM') == '64kB', 'maintenanceWorkMem 64kB floor override')
+check(db_container.get('args') == ['postgres', '-c', 'random_page_cost=1.1'], 'extraArgs override')
+dshm = [v for v in db['volumes'] if v['name'] == 'dshm'][0]
+check(dshm['emptyDir']['sizeLimit'] == '4Gi', 'dshm sizeLimit override')
 PYTEST
   for setting in maxPoolSize=0 maxPoolSize=1001 maxPoolSize=bad connectionTimeoutSeconds=0 connectionTimeoutSeconds=301 commandTimeoutSeconds=0 commandTimeoutSeconds=3601 tempFileLimitMb=0 tempFileLimitMb=-1 tempFileLimitMb=2097152 tempFileLimitMb=bad; do
     expect_render_failure database-invalid "${setting%%=*}" "$chart" --set "backend.performance.database.$setting"
   done
+  for setting in \
+    sharedBuffers=512M \
+    sharedBuffers=64kB \
+    sharedBuffers=9TB \
+    effectiveCacheSize=bad \
+    effectiveCacheSize=4kB \
+    workMem=32kB \
+    workMem=3TB \
+    maintenanceWorkMem=32kB \
+    maxWalSize=16MB \
+    checkpointTimeout=15m \
+    checkpointTimeout=10s \
+    checkpointTimeout=2d \
+    maxConnections=5 \
+    maxConnections=300000; do
+    expect_render_failure postgres-invalid "${setting%%=*}" "$chart" --set "database.postgresql.$setting"
+  done
+  expect_render_failure shm-invalid shmSize "$chart" --set database.shmSize=bad
   for limit in 0.9 1; do
     # A values file keeps the ratio numeric; Helm --set treats decimal values as strings.
     printf 'backend:\n  performance:\n    readModel:\n      databaseVolumeUsageLimit: %s\n' "$limit" >"$scratch/volume-limit.yaml"

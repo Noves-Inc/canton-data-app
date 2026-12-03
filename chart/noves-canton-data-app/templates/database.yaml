@@ -60,6 +60,14 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- $pg := .Values.database.postgresql | default dict }}
+          {{- with $pg.extraArgs }}
+          args:
+            - postgres
+            {{- range . }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
           ports:
             - name: postgresql
               containerPort: 5432
@@ -73,6 +81,20 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.database.existingSecret }}
                   key: {{ .Values.database.passwordKey }}
+            - name: POSTGRES_SHARED_BUFFERS
+              value: {{ $pg.sharedBuffers | default "512MB" | quote }}
+            - name: POSTGRES_EFFECTIVE_CACHE_SIZE
+              value: {{ $pg.effectiveCacheSize | default "2GB" | quote }}
+            - name: POSTGRES_WORK_MEM
+              value: {{ $pg.workMem | default "16MB" | quote }}
+            - name: POSTGRES_MAINTENANCE_WORK_MEM
+              value: {{ $pg.maintenanceWorkMem | default "256MB" | quote }}
+            - name: POSTGRES_MAX_CONNECTIONS
+              value: {{ $pg.maxConnections | default 200 | int64 | quote }}
+            - name: POSTGRES_MAX_WAL_SIZE
+              value: {{ $pg.maxWalSize | default "8GB" | quote }}
+            - name: POSTGRES_CHECKPOINT_TIMEOUT
+              value: {{ $pg.checkpointTimeout | default "15min" | quote }}
           volumeMounts:
             - name: data
               mountPath: /home/postgres/pgdata
@@ -98,7 +120,7 @@ spec:
         - name: dshm
           emptyDir:
             medium: Memory
-            sizeLimit: 1Gi
+            sizeLimit: {{ .Values.database.shmSize | default "1Gi" }}
         {{- if .Values.migration.enabled }}
         - name: data
           persistentVolumeClaim:
