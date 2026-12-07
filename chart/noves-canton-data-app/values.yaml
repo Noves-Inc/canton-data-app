@@ -135,8 +135,8 @@ database:
   tolerations: null
   image:
     repository: ghcr.io/noves-inc/noves-canton-database-v4
-    tag: "4.2.12"
-    digest: "sha256:81991e8b40ab12fd76173ff02e99fbde3eb305dbe4a91985a33a309d29b51625"
+    tag: "4.2.13"
+    digest: "sha256:9162a8c8f15b5809f55d18397d5a6e398b3cdec88afeb8b66387d4a245458416"
     pullPolicy: IfNotPresent
   podSecurityContext:
     runAsNonRoot: true
@@ -160,6 +160,22 @@ database:
     size: 100Gi
     # Production should explicitly select verified encrypted SSD-backed block storage.
     storageClass: ""
+  # Size of the in-memory /dev/shm volume mounted into PostgreSQL. Increase alongside
+  # sharedBuffers when allocating more memory to the database pod.
+  shmSize: 1Gi
+  # PostgreSQL server tuning. Defaults suit the default 2Gi-8Gi database container.
+  # Scale sharedBuffers (~25% of DB RAM) and effectiveCacheSize (~50-75% of DB RAM)
+  # when provisioning a larger database pod.
+  postgresql:
+    sharedBuffers: "512MB"
+    effectiveCacheSize: "2GB"
+    workMem: "16MB"
+    maintenanceWorkMem: "256MB"
+    maxConnections: 200
+    maxWalSize: "8GB"
+    checkpointTimeout: "15min"
+    # Additional postgres command-line flags (for example: ["-c", "random_page_cost=1.1"]).
+    extraArgs: []
   resources:
     requests:
       cpu: "1"
