@@ -2,11 +2,13 @@ apiVersion: v2
 name: noves-canton-app
 description: Noves Data App for Canton validators
 type: application
-version: 4.2.12
-appVersion: "4.2.12"
+version: 4.2.13
+appVersion: "4.2.13"
 kubeVersion: ">=1.27.0-0"
 annotations:
   artifacthub.io/category: integration-delivery
   artifacthub.io/changes: |
     - kind: fixed
-      description: Refuse offline secret generation and document Argo CD migration and key recovery.
+      description: Reduce repeated accounting-history reads on large databases.
+    - kind: added
+      description: Configure PostgreSQL server tuning in Helm and Docker Compose.
