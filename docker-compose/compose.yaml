@@ -29,7 +29,7 @@ services:
     restart: unless-stopped
 
   backend:
-    image: ${BACKEND_IMAGE:-ghcr.io/noves-inc/noves-canton-backend-v4:4.2.13@sha256:f1da8d7d603297ac27ff6c0177e8455aadab9151201302c2a94f95882f33557f}
+    image: ${BACKEND_IMAGE:-ghcr.io/noves-inc/noves-canton-backend-v4:4.2.13@sha256:310f2a04cfdf6ee1ac5ac3a7a18d4f70f933314558f353824fa0b323cd3a3bef}
     container_name: noves-canton-backend-v4
     environment:
       INDEX_DB_HOST: database
@@ -113,7 +113,7 @@ services:
     restart: unless-stopped
 
   frontend:
-    image: ${FRONTEND_IMAGE:-ghcr.io/noves-inc/noves-canton-frontend-v4:4.2.13@sha256:2ff8ece0ebf6ea972ded91507dfd304c2e53b9ec6d79731490c9c353f01373f1}
+    image: ${FRONTEND_IMAGE:-ghcr.io/noves-inc/noves-canton-frontend-v4:4.2.13@sha256:cbef1c5ff70856d88b1f7380c2a263df3de7b157a14be33c5cd40730ad1bd02d}
     container_name: noves-canton-frontend-v4
     environment:
       PORT: "3000"
