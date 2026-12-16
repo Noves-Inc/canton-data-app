@@ -73,6 +73,9 @@ backend:
       backgroundIndexingDutyPercent: 100
   # Streaming runs inside the backend. Tune only after measuring delivery latency, query load,
   # and WebSocket memory use.
+  accountingExport:
+    maxRows: 1000000
+    selectionTimeoutSeconds: 30
   streaming:
     pollIntervalMs: 5000
     pageSize: 100

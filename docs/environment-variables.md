@@ -185,6 +185,26 @@ Database and read-model tuning:
   safeguards. Keep sufficient space for those files, background work, and ongoing ledger growth.
 - `BACKGROUND_INDEXING_DUTY_PERCENT` defaults to `100`. Values from `1` through `99` pace background indexing.
 
+**Export selection limits**
+
+Use these settings to limit how many rows you select and how long selection can take
+across all parties in one indexed transaction or cost-basis export. File generation and
+public scan candidate collection have separate limits.
+
+| Compose variable | Helm value | Default | Whole number range |
+|---|---|---|---|
+| `ACCOUNTING_EXPORT_MAX_ROWS` | `backend.accountingExport.maxRows` | 1000000 | 1 to 100000000 rows |
+| `ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS` | `backend.accountingExport.selectionTimeoutSeconds` | 30 | 1 to 3600 seconds |
+
+Count lock waits and commit time in the selection budget. You can raise the timeout
+without changing `DATABASE_COMMAND_TIMEOUT_SECONDS`. Check both values before restarting.
+The backend rejects out-of-range values at startup. Older versions ignore these settings.
+
+If you hit a limit, try a shorter date range or fewer parties first. During selection,
+the indexer may have to wait for the export to commit or roll back before it can record
+progress for the same parties. Check indexing lag before raising the timeout and free
+disk space before raising the row limit.
+
 Stream delivery tuning:
 
 - `STREAM_POLL_INTERVAL_MS` defaults to `5000`.
