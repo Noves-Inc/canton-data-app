@@ -71,11 +71,12 @@ backend:
       databaseVolumeUsageLimit: 0.85
       # 100 runs normally. Values 1-99 pace background indexing to leave foreground headroom.
       backgroundIndexingDutyPercent: 100
-  # Streaming runs inside the backend. Tune only after measuring delivery latency, query load,
-  # and WebSocket memory use.
+  # The row cap covers the export. The timeout applies to each selection statement.
   accountingExport:
     maxRows: 1000000
     selectionTimeoutSeconds: 30
+  # Streaming runs inside the backend. Tune only after measuring delivery latency, query load,
+  # and WebSocket memory use.
   streaming:
     pollIntervalMs: 5000
     pageSize: 100
