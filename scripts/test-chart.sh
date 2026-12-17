@@ -275,6 +275,8 @@ database_tuning_contracts() {
 env = {e['name']: e.get('value') for e in pod('backend')['spec']['containers'][0]['env']}
 for name, value in [('DATABASE_MAX_POOL_SIZE', '40'), ('DATABASE_CONNECTION_TIMEOUT_SECONDS', '15'), ('DATABASE_COMMAND_TIMEOUT_SECONDS', '120')]:
     check(env.get(name) == value, f"{name} default")
+check(env.get('ACCOUNTING_EXPORT_MAX_ROWS') == '1000000', 'export row default')
+check(env.get('ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS') == '30', 'export timeout default')
 check('DATABASE_TEMP_FILE_LIMIT_MB' not in env, 'unset temp budget preserves existing defaults')
 check(env.get('DATABASE_VOLUME_USAGE_LIMIT') == '0.85', 'database volume usage default')
 
@@ -296,6 +298,8 @@ dshm = [v for v in db['volumes'] if v['name'] == 'dshm'][0]
 check(dshm['emptyDir']['sizeLimit'] == '1Gi', 'dshm default sizeLimit')
 PYTEST
   render "$manifest" "$chart" \
+    --set backend.accountingExport.maxRows=100000000 \
+    --set backend.accountingExport.selectionTimeoutSeconds=3600 \
     --set backend.performance.database.maxPoolSize=20 \
     --set backend.performance.database.connectionTimeoutSeconds=45 \
     --set backend.performance.database.commandTimeoutSeconds=30 \
@@ -309,6 +313,8 @@ PYTEST
     --set database.postgresql.extraArgs[1]=random_page_cost=1.1
   assert_render "$manifest" database-overrides <<'PYTEST'
 env = {e['name']: e.get('value') for e in pod('backend')['spec']['containers'][0]['env']}
+check(env.get('ACCOUNTING_EXPORT_MAX_ROWS') == '100000000', 'export row override')
+check(env.get('ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS') == '3600', 'export timeout override')
 for name, value in [('DATABASE_MAX_POOL_SIZE', '20'), ('DATABASE_CONNECTION_TIMEOUT_SECONDS', '45'), ('DATABASE_COMMAND_TIMEOUT_SECONDS', '30'), ('DATABASE_TEMP_FILE_LIMIT_MB', '8192')]:
     check(env.get(name) == value, f"{name} override")
 db = find('StatefulSet', 'cda-database')['spec']['template']['spec']
@@ -322,6 +328,9 @@ check(db_container.get('args') == ['postgres', '-c', 'random_page_cost=1.1'], 'e
 dshm = [v for v in db['volumes'] if v['name'] == 'dshm'][0]
 check(dshm['emptyDir']['sizeLimit'] == '4Gi', 'dshm sizeLimit override')
 PYTEST
+  for setting in maxRows=0 maxRows=100000001 maxRows=bad selectionTimeoutSeconds=0 selectionTimeoutSeconds=3601 selectionTimeoutSeconds=1.5; do
+    expect_render_failure export-invalid "${setting%%=*}" "$chart" --set "backend.accountingExport.$setting"
+  done
   for setting in maxPoolSize=0 maxPoolSize=1001 maxPoolSize=bad connectionTimeoutSeconds=0 connectionTimeoutSeconds=301 commandTimeoutSeconds=0 commandTimeoutSeconds=3601 tempFileLimitMb=0 tempFileLimitMb=-1 tempFileLimitMb=2097152 tempFileLimitMb=bad; do
     expect_render_failure database-invalid "${setting%%=*}" "$chart" --set "backend.performance.database.$setting"
   done
