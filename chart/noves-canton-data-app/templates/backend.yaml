@@ -144,6 +144,11 @@ spec:
               value: {{ .Values.backend.performance.readModel.databaseVolumeUsageLimit | default 0.85 | quote }}
             - name: BACKGROUND_INDEXING_DUTY_PERCENT
               value: {{ .Values.backend.performance.readModel.backgroundIndexingDutyPercent | int64 | quote }}
+            {{- $export := .Values.backend.accountingExport | default dict }}
+            - name: ACCOUNTING_EXPORT_MAX_ROWS
+              value: {{ $export.maxRows | default 1000000 | int64 | quote }}
+            - name: ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS
+              value: {{ $export.selectionTimeoutSeconds | default 30 | int64 | quote }}
             - name: STREAM_POLL_INTERVAL_MS
               value: {{ .Values.backend.streaming.pollIntervalMs | int64 | quote }}
             - name: STREAM_PAGE_SIZE

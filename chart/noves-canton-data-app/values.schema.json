@@ -380,6 +380,14 @@
         "containerSecurityContext": { "type": "object" },
         "extraEnv": { "type": "array", "items": { "type": "object" } },
         "performance": { "$ref": "#/$defs/backendPerformance" },
+        "accountingExport": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxRows": { "type": "integer", "minimum": 1, "maximum": 100000000 },
+            "selectionTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+          }
+        },
         "streaming": { "$ref": "#/$defs/streaming" },
         "allowPrivateWebhookTargets": { "type": "boolean" },
         "resources": { "type": "object" }

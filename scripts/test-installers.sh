@@ -302,12 +302,18 @@ compose_file_contracts() {
       {source: "installation-canary-frontend", target: "/installation-secrets/canary-capability", read_only: true, create: false}
     ] and
     secret_binds("database") == [] and
+    .services.backend.environment.ACCOUNTING_EXPORT_MAX_ROWS == "1000000" and
+    .services.backend.environment.ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS == "30" and
     .services.backend.environment.INSTALLATION_KEK_FILE == "/installation-secrets/kek" and
     .services.backend.environment.INSTALLATION_CANARY_CAPABILITY_FILE == "/installation-secrets/canary-capability" and
     .services.frontend.environment.INSTALLATION_CANARY_CAPABILITY_FILE == "/installation-secrets/canary-capability" and
     (.services.frontend.environment | has("INSTALLATION_KEK_FILE") | not) and
     (.services.database.environment | has("INSTALLATION_KEK_FILE") | not)
-  ' "$scratch/compose.json" >/dev/null || { jq '.services | map_values({volumes, environment})' "$scratch/compose.json" >&2; fail "compose secret mounts"; }
+  ' "$scratch/compose.json" >/dev/null || { jq '.services | map_values({volumes, environment})' "$scratch/compose.json" >&2; fail "compose backend defaults or secret mounts"; }
+  (cd "$dir" && ACCOUNTING_EXPORT_MAX_ROWS=5000000 ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS=600 \
+    docker compose --env-file .env -f compose.yaml config --format json) |
+    jq -e '.services.backend.environment | .ACCOUNTING_EXPORT_MAX_ROWS == "5000000" and
+      .ACCOUNTING_EXPORT_SELECTION_TIMEOUT_SECONDS == "600"' >/dev/null || fail "compose export overrides"
 }
 
 # Runs the installer's root permission step in a local Linux container (real ownership semantics,
