@@ -43,6 +43,16 @@ Recreate or roll out the container with the updated environment. A plain Docker 
 
 Use the correct identity separately for testnet and mainnet. An explicit party setting does not bypass installation verification or grant account membership.
 
+## Approve installation enrollment
+
+Starting with 4.2.14, the Data App can ask a validator operator to approve a new installation. This can also happen after a reinstall with a fresh database or recovery with a new installation identity. Check each node separately, even if it shares a Noves account with an active installation.
+
+1. Sign in to the Data App as a participant user with `CanActAs` rights for the validator party. Read access for M2M indexing alone is insufficient.
+2. Select the validator node and open **Backend Status → Installation Identity**. If the node is already **Active**, you're done.
+3. When prompted, click **Approve enrollment**. Check the validator node, party, network and installation ID. If you don't recognize the installation or the details are wrong, cancel and check the deployment with your operator.
+4. Click **Submit approval**. The Data App creates a zero-value Canton Wallet offer on behalf of the validator party. The enrollment service verifies the offer and rejects it to close it. No funds move. You complete this step in the Data App.
+5. Wait for **Active** before continuing account setup. Use **Check status** to refresh the selected node while enrollment finishes.
+
 ## Distinguish setup problems
 
 | Problem | Action |
@@ -50,7 +60,8 @@ Use the correct identity separately for testnet and mainnet. An explicit party s
 | Validator identity is not available | Configure the full validator party as above and restart the backend. |
 | Backend cannot authenticate to or reach the participant | Check the [M2M configuration](docker-compose.md#3-configure-browser-login-and-m2m-indexing), participant address and TLS settings. Setting a validator party cannot repair this connection. |
 | Network identity cannot be resolved | Check backend startup status and the configured synchronizer alias. Do not change the validator party to guess a network. |
-| Installation verification is pending | Allow the automatic verification to finish. If it persists, check that the backend M2M connection can read the validator party's private ledger data and contact Noves support. |
+| Waiting for approval | [Approve enrollment](#approve-installation-enrollment). If the button is missing, check the selected node and ask a user with `CanActAs` rights for its validator party to sign in. |
+| Approval submitted or verification in progress | Use **Check status**. If verification stalls, check that the backend M2M connection can read the validator party's private ledger data and contact Noves support. |
 | Your user is not an account member | Ask an existing account administrator to grant access. Reinstalling or entering company details does not grant membership. |
 | Noves account services are temporarily unavailable | Retry later. This does not mean the existing account was deleted or that you should create a replacement. |
 

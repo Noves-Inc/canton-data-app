@@ -90,7 +90,12 @@ run:
 - A running Canton validator with a reachable Ledger API
 - Auth0 or Keycloak for browser sign-in and dedicated indexing user
 
-After installation, sign in to start using the free tier. Upgrade from the
+After installation, sign in and check **Backend Status → Installation Identity**.
+If prompted, a validator operator with `CanActAs` rights for the validator party
+must [approve enrollment](docs/account-setup.md#approve-installation-enrollment)
+in the Data App before you can use account features.
+
+Once the installation is active, you can use the free tier. Upgrade from the
 Account page if you need more history, parties, users, or features.
 
 ## Hardware requirements
