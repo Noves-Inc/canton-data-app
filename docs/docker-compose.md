@@ -400,7 +400,7 @@ Do not remove the database volume or run `down --volumes` to recover from a lost
    docker compose --env-file .env -f compose.yaml stop backend
    ```
 
-2. List the stored credentials. The output holds node ids, statuses and installation ids, and no key material:
+2. List the stored credentials and save the output for comparison after recovery. The query returns only node IDs, statuses and installation IDs:
 
    ```bash
    cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
@@ -457,7 +457,9 @@ Do not remove the database volume or run `down --volumes` to recover from a lost
    curl -fsS http://127.0.0.1:8090/ready
    ```
 
-   Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Confirm that the status becomes **Active** and the installation ID differs from the one listed in step 2. Account features return when the status is active.
+   Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Use **Check status** to confirm that each node becomes **Active**. Account features return when the node is active.
+
+   Run the read-only query from step 2 again. For each recovered node that had an installation ID before recovery, confirm that the new ID differs from the one you saved.
 
 ### Optional S3 storage
 

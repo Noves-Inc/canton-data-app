@@ -348,7 +348,7 @@ export RELEASE=noves-canton-data-app    # the Helm release name
    ```
 
    If the first block reports that the Deployment was not found, it is already gone; continue. Repeat the second command until it lists no pods. The backend was not serving while it refused to start, so deleting its Deployment adds no downtime.
-4. List the stored credentials. The output holds node ids, statuses and installation ids, and no key material:
+4. List the stored credentials and save the output for comparison after recovery. The query returns only node IDs, statuses and installation IDs:
 
    ```bash
    kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
@@ -402,7 +402,9 @@ export RELEASE=noves-canton-data-app    # the Helm release name
    curl -fsS http://127.0.0.1:8090/ready
    ```
 
-   Run the `curl` command from another terminal. Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Confirm that the status becomes **Active** and the installation ID differs from the one listed in step 4. Account features return when the status is active.
+   Run the `curl` command from another terminal. Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Use **Check status** to confirm that each node becomes **Active**. Account features return when the node is active.
+
+   Run the read-only query from step 4 again. For each recovered node that had an installation ID before recovery, confirm that the new ID differs from the one you saved.
 
 ### Argo CD and helm template
 
