@@ -13,8 +13,8 @@ backend:
   replicaCount: 1
   image:
     repository: ghcr.io/noves-inc/noves-canton-backend-v4
-    tag: "4.2.13"
-    digest: "sha256:310f2a04cfdf6ee1ac5ac3a7a18d4f70f933314558f353824fa0b323cd3a3bef"
+    tag: "4.2.14"
+    digest: "sha256:4e4d459a03281a2ec3c970cc302ce7ca013d6a28eab9257f3d23977050125a52"
     pullPolicy: IfNotPresent
   podSecurityContext:
     fsGroup: 1654
@@ -100,8 +100,8 @@ frontend:
   replicaCount: 1
   image:
     repository: ghcr.io/noves-inc/noves-canton-frontend-v4
-    tag: "4.2.13"
-    digest: "sha256:cbef1c5ff70856d88b1f7380c2a263df3de7b157a14be33c5cd40730ad1bd02d"
+    tag: "4.2.14"
+    digest: "sha256:16fc6cbedfa8b4ce2d52869140ed00942e359097b2298fdf660f5e080b7d4eaa"
     pullPolicy: IfNotPresent
   podSecurityContext:
     seccompProfile:
@@ -135,8 +135,8 @@ database:
   tolerations: null
   image:
     repository: ghcr.io/noves-inc/noves-canton-database-v4
-    tag: "4.2.13"
-    digest: "sha256:9162a8c8f15b5809f55d18397d5a6e398b3cdec88afeb8b66387d4a245458416"
+    tag: "4.2.14"
+    digest: "sha256:33cb88fd478d085c384c52b3a9df03592841085800ec91dd80f3158deb124335"
     pullPolicy: IfNotPresent
   podSecurityContext:
     runAsNonRoot: true
