@@ -121,7 +121,7 @@ docker compose --env-file .env -f compose.yaml restart backend
 
 For an unrelated server-CA rollover, create `ca-bundle.pem` with the old root followed by the new root. Point `cert_file` at that bundle, restart the backend, and verify it still reaches the participant using the old certificate. Then switch the participant to its new certificate and verify connectivity. Finally replace the bundle with the new root only and restart the backend again. If a trust-overlap bundle or cross-signed participant certificate is not available, schedule a maintenance window instead. For a client-identity rollover, keep both client identities trusted until the restarted backend is healthy.
 
-For a fresh installation with an existing account, see [Account and installation setup](account-setup.md) for validator identity configuration and setup troubleshooting.
+See [Configure the validator party](account-setup.md#configure-the-validator-party) to set the validator identity before startup.
 
 ## 3. Configure browser login and M2M indexing
 
@@ -389,7 +389,7 @@ The symptom is a backend that exits at startup after logging:
 Installation key store failed closed: the configured key-encryption key does not decrypt the installation key stored for node <node id>.
 ```
 
-The database keeps one installation credential per node in the `installation_credentials` table. Removing a node's row makes the backend treat that node as never enrolled: at the next start it creates a new signing key, encrypts it with the KEK file it is given, and enrolls again without further action. Nothing else in the database changes. Ledger history, indexes, reports, exports and settings stay as they are. The node receives a new installation identity, and its account features stay unavailable until the new enrollment is active.
+The database keeps one installation credential per node in the `installation_credentials` table. Removing a node's row makes the backend treat that node as never enrolled: at the next start it creates a new signing key, encrypts it with the KEK file it is given, and starts a new enrollment. A validator operator may need to approve it. Nothing else in the database changes. Ledger history, indexes, reports, exports and settings stay as they are. The node receives a new installation identity, and its account features stay unavailable until the new enrollment is active.
 
 Do not remove the database volume or run `down --volumes` to recover from a lost KEK.
 
@@ -400,7 +400,7 @@ Do not remove the database volume or run `down --volumes` to recover from a lost
    docker compose --env-file .env -f compose.yaml stop backend
    ```
 
-2. List the stored credentials. The output holds node ids, statuses and installation ids, and no key material:
+2. List the stored credentials and save the output for comparison after recovery. The query returns only node IDs, statuses and installation IDs:
 
    ```bash
    cd "${APP_INSTALL_DIR:?set the installation directory}/docker-compose"
@@ -457,7 +457,9 @@ Do not remove the database volume or run `down --volumes` to recover from a lost
    curl -fsS http://127.0.0.1:8090/ready
    ```
 
-   Then open the Backend Status page: the **Installation Identity** section shows each recovered node enrolling and then active, with an installation ID different from the one listed in step 2. Account features return when the status is active.
+   Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Use **Check status** to confirm that each node becomes **Active**. Account features return when the node is active.
+
+   Run the read-only query from step 2 again. For each recovered node that had an installation ID before recovery, confirm that the new ID differs from the one you saved.
 
 ### Optional S3 storage
 
@@ -565,6 +567,8 @@ curl -fsS http://127.0.0.1:8090/api/v2/capture/status | jq
 ```
 
 The M2M indexing status must show the indexer running across every configured participant without a network or token error. Complete the browser and M2M checks in [Verify authentication](authentication/verify.md).
+
+Backend readiness does not guarantee account access. After signing in, check **Backend Status → Installation Identity** for each node. If prompted, a validator operator with `CanActAs` rights for the validator party must [approve enrollment](account-setup.md#approve-installation-enrollment). Confirm that the node becomes **Active**.
 
 ## Operations and upgrades
 

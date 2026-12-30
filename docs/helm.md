@@ -304,7 +304,7 @@ The symptom is a backend that exits at startup after logging:
 Installation key store failed closed: the configured key-encryption key does not decrypt the installation key stored for node <node id>.
 ```
 
-The database keeps one installation credential per node in the `installation_credentials` table. Removing a node's row makes the backend treat that node as never enrolled: at the next start it creates a new signing key, encrypts it with the KEK it is given, and enrolls again without further action. Nothing else in the database changes. Ledger history, indexes, reports, exports and settings stay as they are. The node receives a new installation identity, and its account features (the Platform API key, the Account page, purchases, add-ons, subscription linking and earnings withdrawal) stay unavailable until the new enrollment is active.
+The database keeps one installation credential per node in the `installation_credentials` table. Removing a node's row makes the backend treat that node as never enrolled: at the next start it creates a new signing key, encrypts it with the KEK it is given, and starts a new enrollment. A validator operator may need to approve it. Nothing else in the database changes. Ledger history, indexes, reports, exports and settings stay as they are. The node receives a new installation identity, and its account features (the Platform API key, the Account page, purchases, add-ons, subscription linking and earnings withdrawal) stay unavailable until the new enrollment is active.
 
 The procedure also deletes the failed backend Deployment, and that step is required. The Deployment records the checksum of the KEK it was created with, and the chart refuses every later `helm upgrade` or sync whose KEK differs from that record. Scaling the Deployment to zero and back keeps the record of the lost KEK: the backend would start, and the next upgrade would then reject the KEK the installation now depends on. Deleting the Deployment and letting Helm or Argo CD create it again records the replacement KEK instead. This is not a way around the check for any other case: when the original KEK exists, restore it.
 
@@ -348,7 +348,7 @@ export RELEASE=noves-canton-data-app    # the Helm release name
    ```
 
    If the first block reports that the Deployment was not found, it is already gone; continue. Repeat the second command until it lists no pods. The backend was not serving while it refused to start, so deleting its Deployment adds no downtime.
-4. List the stored credentials. The output holds node ids, statuses and installation ids, and no key material:
+4. List the stored credentials and save the output for comparison after recovery. The query returns only node IDs, statuses and installation IDs:
 
    ```bash
    kubectl --context "${KUBE_CONTEXT:?set the exact context}" \
@@ -402,7 +402,9 @@ export RELEASE=noves-canton-data-app    # the Helm release name
    curl -fsS http://127.0.0.1:8090/ready
    ```
 
-   Run the `curl` command from another terminal. Then open the Backend Status page: the **Installation Identity** section shows each recovered node enrolling and then active, with an installation ID different from the one listed in step 4. Account features return when the status is active.
+   Run the `curl` command from another terminal. Then open **Backend Status → Installation Identity**. Select each recovered node and [approve enrollment](account-setup.md#approve-installation-enrollment) if prompted. Use **Check status** to confirm that each node becomes **Active**. Account features return when the node is active.
+
+   Run the read-only query from step 4 again. For each recovered node that had an installation ID before recovery, confirm that the new ID differs from the one you saved.
 
 ### Argo CD and helm template
 
@@ -925,7 +927,7 @@ Open `https://api.data.example.com/docs` for Swagger UI. Requests to `/docs` on 
 
 `/ready` proves that startup and database preparation finished. It does not prove that participant M2M indexing is running. The M2M indexing response should report `captureEnabled: true`; after initial loading, the node should report `initialCaptureComplete: true` and `caughtUp: true`.
 
-For a fresh installation with an existing account, see [Account and installation setup](account-setup.md) for validator identity configuration and setup troubleshooting.
+Backend readiness does not guarantee account access. After signing in, check **Backend Status → Installation Identity** for each node. If prompted, a validator operator with `CanActAs` rights for the validator party must [approve enrollment](account-setup.md#approve-installation-enrollment). Confirm that the node becomes **Active**.
 
 ## Troubleshooting
 

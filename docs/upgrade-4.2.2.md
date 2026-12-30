@@ -9,7 +9,8 @@ Upgrade directly from any published release 4.0.0 or later. Keep your installati
 ## Requirements
 
 - Installation KEK file: the backend requires the installation KEK. Compose installations get `.state/installation-kek` when you rerun `scripts/install-compose.sh --directory <same directory>` from the 4.2.14 bundle; back it up together with the database. Helm installations that manage Secrets themselves must create the KEK and canary Secrets first, as described in [Manage the installation Secrets yourself](helm.md#manage-the-installation-secrets-yourself). Installations rendered with `helm template` or Argo CD must also manage the accounting key; see [Argo CD and helm template](helm.md#argo-cd-and-helm-template).
-- Enrollment: the installation must be enrolled so that per-installation credentials are active. Rerunning the installer enrolls it; changing image pins alone leaves credentials disabled.
+- Existing active installations keep working without another approval when you preserve their database and credentials.
+- On networks that require validator approval, new installations and older installations that never finished activation need 4.2.14 or later. If an older installation was verified but never became active, upgrade it and [approve the new enrollment](account-setup.md#approve-installation-enrollment) when prompted. Rerunning the installer alone cannot grant approval.
 - Declare `DATABASE_VOLUME_CAPACITY` (Compose) or `backend.performance.readModel.databaseVolumeCapacity` (Helm). See [Environment variables](environment-variables.md).
 
 ## Docker Compose
